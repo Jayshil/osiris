@@ -1,0 +1,210 @@
+"""Samplers of osiris fits: NUTS from blackjax or numpyro, nested slice sampling
+from blackjax.
+
+Every sampler works on the unconstrained parameters ``z`` of a
+:class:`~osiris.distributions.PriorSet` (``JaxModel.log_density``), so the
+chains never hit a prior boundary.
+
+Starting points (``init='map'``, default): the maximum of the posterior
+from L-BFGS runs started at the prior centre and at ``nstart - 1`` prior
+draws; each chain then starts at a draw from the Laplace approximation
+around it. The samplers work in coordinates whitened by that approximation
+(``u = L^-1 (z - z_map)``, ``L L^T`` the Laplace covariance), where all
+scales are about 1. ``init='prior'`` starts the chains at prior draws
+instead (whitened with the Hessian at the best of them).
+
+Checkpoints (:mod:`.checkpoint`): with a folder, a run saves its state there
+every ``checkpoint_every`` seconds (and on Ctrl-C) and the next run with the
+same options continues from it. NUTS draws are then taken in
+:data:`NUTS_CHUNKS` chunks (same draws as one piec
+
+Modules: :mod:`.start` (L-BFGS maximum and Laplace whitening), :mod:`.nuts`,
+:mod:`.nss`, :mod:`.checkpoint`.
+
+Ported from jstark ``jstark/fitting/jaxfit/samplers.py`` (commit 4b13bd2),
+split into modules without changes.
+"""
+import time
+
+import numpy as np
+
+import jax
+import jax.numpy as jnp
+
+from .start import find_start, laplace_covariance, _initial_positions  # noqa: F401
+from .nuts import NUTS_CHUNKS, _blackjax_nuts, _numpyro_nuts  # noqa: F401
+from .nss import _blackjax_nss
+
+__all__ = ['SAMPLERS', 'OPTIONS', 'NSS_OPTIONS', 'options_of', 'sampler_name', 'check_run',
+           'find_start', 'laplace_covariance', 'run_sampler', 'NUTS_CHUNKS']
+
+# Samplers of osiris
+SAMPLERS = ('blackjax-nuts', 'numpyro-nuts', 'blackjax-nss')
+# options of the samplers and their defaults
+# (target_accept 0.9 and a dense mass matrix: transit models curve sharply at the contact
+# points, and b, a/R*, Rp/R* and the limb darkening are correlated; on a 600-point transit with a
+# ramp, 0.8 and a diagonal mass gave 39 divergences and ESS ~120 for b and a, these ESS ~1200)
+OPTIONS = dict(nchains=4, nwarmup=1000, nsamples=1000, seed=0, target_accept=0.9,
+               max_tree_depth=10, dense_mass=True, chain_method='vectorized', init='map',
+               nstart=8, progress=True, checkpoint_every=600.)
+
+
+# options of the nested slice sampler (blackjax-nss); None: chosen from nlive and the dimension
+NSS_OPTIONS = dict(nlive=500, num_delete=None, num_inner_steps=None, dlogz=0.01, max_steps=200000,
+                   nsamples=None, seed=0, progress=True, checkpoint_every=600.)
+
+
+
+def sampler_name(name):
+    """Standard name of a sampler (``'blackjax_nuts'`` -> ``'blackjax-nuts'``), or None
+    for an unknown one."""
+    if not isinstance(name, str):
+        return None
+    s = name.strip().lower().replace('_', '-')
+    return s if s in SAMPLERS else None
+
+
+def options_of(name):
+    """Options and defaults of a JAX sampler."""
+    return NSS_OPTIONS if name == 'blackjax-nss' else OPTIONS
+
+
+def _check_options(options, name='blackjax-nuts'):
+    defaults = options_of(name)
+    out = dict(defaults)
+    unknown = set(options) - set(defaults)
+    if unknown:
+        raise TypeError(f'Unknown option(s) of {name}: {sorted(unknown)} (available: {sorted(defaults)}).')
+    out.update(options)
+    if out['checkpoint_every'] is not None:
+        out['checkpoint_every'] = float(out['checkpoint_every'])
+        if not out['checkpoint_every'] > 0:
+            raise ValueError('checkpoint_every must be positive (seconds), or None for no checkpoints.')
+    if name == 'blackjax-nss':
+        for k in ('nlive', 'num_delete', 'num_inner_steps', 'max_steps', 'nsamples'):
+            if out[k] is not None:
+                out[k] = int(out[k])
+                if out[k] < 1:
+                    raise ValueError(f'{k} must be positive.')
+        if out['num_delete'] is not None and out['num_delete'] >= out['nlive']:
+            raise ValueError('num_delete must be smaller than nlive.')
+        if not float(out['dlogz']) > 0:
+            raise ValueError('dlogz must be positive.')
+        return out
+    for k in ('nchains', 'nwarmup', 'nsamples', 'max_tree_depth', 'nstart'):
+        out[k] = int(out[k])
+        if out[k] < (0 if k == 'nwarmup' else 1):
+            raise ValueError(f'{k} must be positive.')
+    if not 0 < float(out['target_accept']) < 1:
+        raise ValueError('target_accept must be between 0 and 1.')
+    if out['chain_method'] not in ('vectorized', 'sequential'):
+        raise ValueError("chain_method must be 'vectorized' (all chains at once) or 'sequential'.")
+    return out
+
+
+def check_run(sampler, options):
+    """Standard sampler name and complete options; raises for unknown ones."""
+    name = sampler_name(sampler)
+    if name is None:
+        raise ValueError(f'Unknown sampler {sampler!r} (available: {list(SAMPLERS)}).')
+    return name, _check_options(options, name)
+
+
+def run_sampler(model, sampler, checkpoint=None, **options):
+    """Sample the posterior of a :class:`~osiris.models.JaxModel`.
+
+    Parameters
+    ----------
+    model : JaxModel
+    sampler : str
+        ``'blackjax-nuts'``, ``'numpyro-nuts'`` (NUTS) or ``'blackjax-nss'``
+        (nested slice sampling: posterior and evidence ``lnZ``).
+    **options
+        ``nchains`` (4), ``nwarmup`` (1000), ``nsamples`` (1000 per chain),
+        ``seed`` (0), ``target_accept`` (0.9), ``max_tree_depth`` (10),
+        ``dense_mass`` (True), ``chain_method`` (``'vectorized'``: all
+        chains in one vmapped computation; ``'sequential'``), ``init``
+        (``'map'``, ``'prior'``, a dict ``{name: value}`` or an array of
+        parameter values), ``nstart`` (8 optimiser starts), ``progress``.
+        ``blackjax-nss``: ``nlive`` (500), ``num_delete`` (nlive / 10
+        replaced per step), ``num_inner_steps`` (5 x dimension slice steps
+        per new point), ``dlogz`` (0.01), ``max_steps``, ``nsamples``
+        (posterior draws; default the effective sample size), ``seed``,
+        ``progress``. All: ``checkpoint_every`` (600 s; None: no checkpoints).
+    checkpoint : str or None
+        Folder of the checkpoint (:mod:`.checkpoint`): an unfinished run
+        saved there with the same options is continued, and this run saves
+        its state every ``checkpoint_every`` seconds and on Ctrl-C. The file
+        stays after the run (``osiris.fit`` removes it once the results
+        are saved; ``Checkpoint.remove`` otherwise). None (default): none.
+
+    Returns
+    -------
+    :class:`~osiris.results.JaxResults`
+    """
+    from ..results import JaxResults
+    from .checkpoint import Checkpoint
+    name, opts = check_run(sampler, options)
+    ck = None
+    if checkpoint is not None and opts['checkpoint_every'] is not None:
+        ck = Checkpoint(checkpoint, name, opts)
+    saved = ck.load() if ck is not None else None
+    if saved is not None and opts['progress']:
+        print(f'{name}: continuing the run saved in {ck.path}', flush=True)
+    if name == 'blackjax-nss':
+        return _blackjax_nss(model, opts, ck, saved)
+    rng = np.random.default_rng(opts['seed'])
+    data = model.data
+
+    def logdens(z):
+        return model._log_density(z, data)
+
+    t = time.time()
+    lp = jax.jit(logdens)
+    try:
+        float(lp(jnp.asarray(model.prior_set.unconstrain(model.prior_set.centre()))))
+    except jax.errors.TracerArrayConversionError as exc:
+        raise TypeError('A non-linear function converts JAX arrays to NumPy: write it with '
+                        'jax.numpy (import jax.numpy as jnp; jnp.exp, jnp.sin, ...) for the JAX '
+                        f'samplers ({exc}).') from exc
+    if saved is not None:
+        z0, cov, centre, start, tstart = (saved['start'][k] for k in ('z0', 'cov', 'centre', 'info', 'time'))
+    else:
+        if opts['progress'] and isinstance(opts['init'], str) and opts['init'] == 'map':
+            print(f'{name}: posterior maximum from {opts["nstart"]} starts', flush=True)
+        z0, cov, centre, start = _initial_positions(logdens, model.prior_set, opts, rng)
+        tstart = time.time() - t
+        if cov is None:      # init='prior' or given values: scales from the best starting point
+            best = z0[int(np.argmax([float(lp(jnp.asarray(q))) for q in z0]))]
+            cov, start['hessian_positive_definite'] = laplace_covariance(logdens, best)
+            centre = best
+    first = dict(z0=z0, cov=cov, centre=centre, info=start, time=tstart)
+    resumes = 0 if saved is None else saved['resumes'] + 1
+
+    def save(**run):
+        ck.save(dict(start=first, run=run, resumes=resumes))
+
+    if ck is not None and saved is None:
+        save()
+    # Sample u = L^-1 (z - centre), whitened by the Laplace approximation (L L^T = cov): every
+    # scale is ~1 and the correlations at the maximum are removed. The warmup's mass-matrix
+    # regularisation assumes unit scales (it adds ~1e-3 to the variances), so without this
+    # parameters with small posterior widths get far too large a mass matrix and tiny steps.
+    # An affine map: the posterior is unchanged (constant Jacobian).
+    L, c = np.linalg.cholesky(cov), centre
+    Lj, cj = jnp.asarray(L), jnp.asarray(c)
+
+    def target(u):
+        return logdens(cj + Lj @ u)
+
+    u0 = np.linalg.solve(L, (z0 - c).T).T
+    key = jax.random.PRNGKey(opts['seed'])
+    run = _blackjax_nuts if name == 'blackjax-nuts' else _numpyro_nuts
+    out = run(target, u0, None, opts, key, ck=ck, resume=None if saved is None else saved['run'],
+              save=save)
+    out['z'] = c + out['z'] @ L.T
+    out['time_start'] = tstart
+    start = dict(start)
+    if ck is not None:
+        start['checkpoint'] = dict(resumes=resumes, writes=ck.writes)
+    return JaxResults.from_chains(model, name, out, settings=opts, start=start)

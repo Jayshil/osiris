@@ -1,0 +1,615 @@
+"""Results of an osiris fit: :class:`fit`, the counterpart of juliet's ``fit`` object.
+
+``results = dataset.fit(sampler=...)`` (:meth:`osiris.load.fit`) runs a
+sampler, or loads the finished fit from ``out_folder``, and returns a
+:class:`fit`. ``fit.load(out_folder)`` reloads a finished fit without its
+dataset object.
+
+``results.posteriors`` is juliet's dict; ``results.lc.evaluate(...)`` and
+``results.rv.evaluate(...)`` take juliet's arguments
+(:mod:`osiris.evaluate`). The other methods (``summary``, ``diagnostics``,
+``report``, ``noise``, ``residuals``, ``rv_residuals``, ``rv_noise``,
+``phase_curve``, ``model_comparison``) are osiris's.
+
+Files in ``out_folder`` (:data:`OSIRIS_FILES`): the inputs as juliet text
+(``lc.txt``, ``rvs.txt``, ``priors.txt``, regressor files), ``fit.json`` (the
+record and fingerprint of the fit), ``inputs.npz`` and ``priors.json`` (the
+exact inputs, read by :meth:`fit.load`), ``posteriors.npz`` (the draws),
+``posteriors.txt`` (juliet's ``posteriors.dat`` table),
+``sampler_diagnostics.ecsv``, ``summary.ecsv``, and while a run is unfinished
+``checkpoint.pkl``.
+
+Ported from jstark ``jstark/fitting/fit.py`` (``BroadbandFit``, commit 4b13bd2).
+"""
+import json
+import os
+import warnings
+
+import numpy as np
+
+from .load import INPUT_FILES, load as _load
+from .priors import lognormal_mean_sd
+from .samplers import SAMPLERS, check_run, sampler_name
+from .utils import b_to_inc, p2p_sigma, phase_curve_quantities, red_noise_beta, rho_to_ar
+
+__all__ = ['fit', 'OSIRIS_FILES', 'osiris_files']
+
+#: every file osiris writes into an output folder (``overwrite=True`` removes them)
+OSIRIS_FILES = tuple(INPUT_FILES.values()) + (
+    'fit.json', 'inputs.npz', 'priors.json', 'posteriors.npz', 'posteriors.txt',
+    'sampler_diagnostics.ecsv', 'summary.ecsv', 'noise.ecsv', 'rv_noise.ecsv', 'checkpoint.pkl',
+    'checkpoint.pkl.tmp', 'model_comparison.json', 'residuals.npz')
+RECORD = 'fit.json'
+#: fit options that change the model (juliet's)
+MODEL_OPTIONS = ('light_travel_delay', 'stellar_radius', 'ecclim', 'pl', 'pu', 'ta')
+# juliet.fit options without a meaning here
+_JULIET_OPTIONS = ('nthreads', 'use_dynesty', 'dynamic', 'dynesty_bound', 'dynesty_sample',
+                   'dynesty_nthreads', 'dynesty_n_effective', 'dynesty_use_stop', 'dynesty_use_pool',
+                   'delta_z_lim', 'n_iter', 'nwalkers', 'nburnin', 'emcee_factor', 'ecclim_lc',
+                   'bound', 'sample', 'use_ultranest', 'pool', 'maxiter', 'maxcall', 'n_effective',
+                   'use_stop', 'dlogz_init', 'nlive_init', 'nlive_batch', 'maxbatch',
+                   'flat_posterior', 'nested_sampler')
+
+
+def osiris_files(folder):
+    """The osiris files present in ``folder`` (paths)."""
+    if folder is None or not os.path.isdir(folder):
+        return []
+    return [os.path.join(folder, f) for f in OSIRIS_FILES if os.path.isfile(os.path.join(folder, f))]
+
+
+def _jsonable(v):
+    if isinstance(v, np.ndarray):
+        return v.tolist()
+    if isinstance(v, np.generic):
+        return v.item()
+    if isinstance(v, (str, int, float, bool, type(None), list, tuple, dict)):
+        return v
+    return repr(v)
+
+
+class fit:
+    """A finished fit: posterior draws, models and result methods.
+
+    Made by :meth:`osiris.load.fit` or :meth:`fit.load`.
+
+    Attributes
+    ----------
+    posteriors : dict
+        juliet's dict: ``{'posterior_samples': {name: array, 'loglike': array}}``
+        and, for nested sampling, ``lnZ``, ``lnZerr``.
+    lc, rv : LCModel, RVModel or None
+        ``lc.evaluate(instrument, ...)``, ``rv.evaluate(instrument, ...)``
+        (juliet's arguments; :mod:`osiris.evaluate`).
+    results : osiris.results.JaxResults
+        The chains, sampler statistics and settings.
+    model : osiris.models.JaxModel
+    dataset : osiris.load
+    sampler, out_folder, record
+    """
+
+    def __init__(self, dataset, sampler='blackjax-nuts', overwrite=False, **options):
+        name = sampler_name(sampler)
+        if name is None:
+            raise ValueError(f'Unknown sampler {sampler!r} (available: {list(SAMPLERS)}).')
+        options = dict(options)
+        juliet = sorted(k for k in options if k in _JULIET_OPTIONS or k.startswith('dynesty_'))
+        if juliet:
+            raise TypeError(f'{juliet}: juliet sampler options, not used by osiris ({name} takes '
+                            f'{sorted(check_run(name, {})[1])}).')
+        if name == 'blackjax-nss' and 'n_live_points' in options:      # juliet's name
+            options.setdefault('nlive', options.pop('n_live_points'))
+        model_opts = {k: options.pop(k) for k in MODEL_OPTIONS if k in options}
+        if dataset.rvs and model_opts.get('ta') is None:
+            tr = np.concatenate([v['t'] for v in dataset.rvs.values()])
+            model_opts['ta'] = float(0.5 * (tr.min() + tr.max()))     # decision D6
+        model_opts = {k: v for k, v in model_opts.items() if v is not None}
+        # errors (unknown options, missing priors, unsupported maps) before the folder is touched
+        _, full = check_run(name, options)
+        self._check_maps(dataset)
+        model = dataset.model(**model_opts)
+        self.dataset, self.model, self.sampler, self.record = dataset, model, name, None
+        self.out_folder, self.verbose = dataset.out_folder, dataset.verbose
+        self.model_options = model_opts
+        self.options = options
+        fingerprint = dataset.fingerprint(model_opts)
+        res = None
+        if self.out_folder is not None:
+            self._check_folder(overwrite, fingerprint)
+            self._write_inputs(fingerprint)
+            res = self._existing_results(full)
+        new = res is None
+        if new:
+            from .samplers import run_sampler
+            res = run_sampler(model, name, checkpoint=self.out_folder, **options)
+        self._finish(res, new)
+
+    # ------------------------------------------------------------------
+    # Folder
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _check_maps(dataset):
+        from .maps import EigenMap
+        for k, m in dataset.planet_maps.items():
+            if isinstance(m, EigenMap) or getattr(m, 'positive', None) == 'reject':
+                raise NotImplementedError(f'planet_map {k}: eigenmaps and maps with positive=\'reject\' '
+                                          'are not available yet in osiris (use EclipseMap with '
+                                          "positive='pixels', 'grid' or 'none').")
+
+    def _check_folder(self, overwrite, fingerprint):
+        """Refuse a folder that holds a different fit; ``overwrite=True`` removes every
+        osiris file of an earlier fit."""
+        files = osiris_files(self.out_folder)
+        rec = os.path.join(self.out_folder, RECORD)
+        if not files:
+            return
+        if not overwrite:
+            if not os.path.isfile(rec):
+                return                         # inputs written by load(): no fit yet
+            with open(rec) as f:
+                same = json.load(f).get('fingerprint') == fingerprint
+            if same:
+                return
+            raise RuntimeError(f'{self.out_folder} holds a different fit (data, regressors, priors or '
+                               'model options changed): use another out_folder, or overwrite=True to '
+                               'delete it and fit again.')
+        for f in files:
+            os.remove(f)
+        if self.verbose:
+            print(f'Removed {len(files)} files of the earlier fit in {self.out_folder}')
+
+    def _write_inputs(self, fingerprint):
+        ds = self.dataset
+        ds.save(self.out_folder)
+        arrays = {}
+        for n, d in ds.data.items():
+            for k in ('t', 'y', 'e', 'X', 'G', 'N', 'ramp_x'):
+                if d.get(k) is not None:
+                    arrays[f'{n}__{k}'] = np.asarray(d[k])
+            arrays[f'{n}__index'] = ds.index_lc[n]
+        for n, v in ds.rvs.items():
+            for k in ('t', 'rv', 'err'):
+                arrays[f'rv:{n}__{k}'] = np.asarray(v[k])
+            arrays[f'rv:{n}__index'] = ds.index_rv[n]
+        np.savez(os.path.join(self.out_folder, 'inputs.npz'), **arrays)
+        pri = {k: dict(distribution=p['distribution'],
+                       hyperparameters=np.asarray(p['hyperparameters'], float).tolist())
+               for k, p in ds.priors.items()}
+        with open(os.path.join(self.out_folder, 'priors.json'), 'w') as f:
+            json.dump(pri, f, indent=1)
+        from . import __version__
+        from .models.systematics import _describe_function
+        rec = dict(fingerprint=fingerprint, osiris=__version__, sampler=self.sampler,
+                   options={k: _jsonable(v) for k, v in self.options.items()},
+                   model_options=self.model_options, lognormal_priors='mean_sd',
+                   ld_laws=ds._ld_string(), supersample=ds.supersample, groups=ds.groups,
+                   aliases=ds.aliases, planet_map={k: m.spec() for k, m in ds.planet_maps.items()},
+                   non_linear={n: dict(zip(('function', 'source'), _describe_function(nl['function'])),
+                                       multiplicative=nl['multiplicative'],
+                                       regressor='time' if nl['regressor'] is None else 'array')
+                               for n, nl in ds.non_linear.items()},
+                   lc={n: dict(n_fit=int(d['t'].size), linear=int(d['X'].shape[1]), gp='G' in d,
+                               lm_stats=ds.lm_stats[n].tolist() if n in ds.lm_stats else None,
+                               model=ds.models[n])
+                       for n, d in ds.data.items()},
+                   rv={n: dict(n_fit=int(v['t'].size)) for n, v in ds.rvs.items()})
+        with open(os.path.join(self.out_folder, RECORD), 'w') as f:
+            json.dump(rec, f, indent=1, default=_jsonable)
+        self.record = rec
+
+    def _existing_results(self, full_options):
+        from .results import JaxResults
+        from .samplers.checkpoint import Checkpoint
+        if JaxResults.exists(self.out_folder):
+            res = JaxResults.load(self.out_folder)
+            if res.sampler == self.sampler and res.names == self.model.prior_set.free:
+                if self.verbose:
+                    print(f'Loaded the finished {self.sampler} fit from {self.out_folder} '
+                          '(overwrite=True to fit again)')
+                return res
+            # another sampler's run of the same fit: run again
+        ck = Checkpoint(self.out_folder, self.sampler, full_options)
+        if ck.exists():
+            ck.check()                         # an unfinished run of other options: error
+            if self.verbose:
+                print(f'Continuing the unfinished {self.sampler} run saved in {ck.path}')
+        return None
+
+    def _finish(self, res, new):
+        self.results = res
+        self._evaluator = None
+        self._map_cache = None
+        if new and self.out_folder is not None:
+            from .samplers.checkpoint import Checkpoint
+            tab = res.save(self.out_folder)
+            Checkpoint(self.out_folder, self.sampler, {}).remove()      # the run is saved
+        else:
+            tab = None
+        if new:
+            report = res.report(tab).split('\n')
+            if self.verbose:
+                print(report[0])
+            for line in report[1:]:
+                warnings.warn(line.replace('WARNING: ', ''))
+        from .evaluate import LCModel, RVModel
+        self.lc = LCModel(self) if self.model.names else None
+        self.rv = RVModel(self) if self.model.rv_names else None
+        if self.out_folder is not None:
+            try:
+                if new or not os.path.isfile(os.path.join(self.out_folder, 'posteriors.txt')):
+                    self._write_posteriors_text()
+                self.summary(save=True)
+            except Exception as exc:           # the fit itself is saved; do not lose it
+                warnings.warn(f'Could not write the posterior tables: {exc}')
+
+    def _write_posteriors_text(self):
+        from .io import posteriors_to_text
+        res = self.results
+        head = [f'# {self.sampler}: {res.nchains} chains x {res.ndraws} draws']
+        if res.lnZ is not None:
+            head.append(f'# lnZ = {res.lnZ:.4f} +- {res.lnZerr:.4f}')
+        with open(os.path.join(self.out_folder, 'posteriors.txt'), 'w') as f:
+            f.write('\n'.join(head) + '\n' + posteriors_to_text(
+                dict(res.posteriors['posterior_samples']), self.priors, self.model.pl, self.model.pu))
+
+    # ------------------------------------------------------------------
+    # Reloading
+    # ------------------------------------------------------------------
+    @classmethod
+    def load(cls, out_folder, non_linear_functions=None, verbose=False):
+        """Reload a finished fit from its folder (no dataset object needed).
+
+        A fit with non-linear functions needs them again
+        (``non_linear_functions={instrument: function}``, or juliet's dicts);
+        only their source is stored, to warn when a function differs.
+        """
+        from .models.systematics import _describe_function
+        from .results import JaxResults
+        folder = os.path.abspath(str(out_folder))
+        rp = os.path.join(folder, RECORD)
+        if not os.path.isfile(rp):
+            raise FileNotFoundError(f'{folder} holds no osiris fit (no {RECORD}).')
+        with open(rp) as f:
+            rec = json.load(f)
+        if not JaxResults.exists(folder):
+            raise FileNotFoundError(f'{folder} holds no finished fit (no posteriors.npz): load() only '
+                                    'reads results; use dataset.fit() to run it.')
+        with open(os.path.join(folder, 'priors.json')) as f:
+            priors = json.load(f)
+        if rec.get('lognormal_priors') != 'mean_sd':
+            for p in priors.values():
+                if str(p['distribution']).lower() == 'lognormal':
+                    p['hyperparameters'] = list(lognormal_mean_sd(*p['hyperparameters']))
+        stored = rec.get('non_linear') or {}
+        given = dict(non_linear_functions or {})
+        given = {n: (f['function'] if isinstance(f, dict) else f) for n, f in given.items()}
+        if set(given) != set(stored):
+            raise ValueError(f'This fit has non-linear functions for {sorted(stored)} (got '
+                             f'{sorted(given)}): pass them as fit.load(..., '
+                             'non_linear_functions={instrument: function}).')
+        for n, f in given.items():
+            if list(_describe_function(f)) != [stored[n]['function'], stored[n]['source']]:
+                warnings.warn(f'The non-linear function of {n} differs from the one that was fitted '
+                              f'(see {RECORD}).')
+        ds = _load.__new__(_load)
+        ds.verbose, ds.out_folder, ds.input_folder = verbose, folder, None
+        ds.priors, ds.aliases = priors, rec.get('aliases') or {}
+        ds.groups = rec.get('groups') or {}
+        ld = rec.get('ld_laws', 'quadratic')
+        ds.ld_laws = ld
+        ds.supersample = {k: tuple(v) for k, v in (rec.get('supersample') or {}).items()}
+        from .maps import EclipseMap
+        ds.planet_maps = {k: EclipseMap.from_spec(v) for k, v in (rec.get('planet_map') or {}).items()}
+        ds.standardise_lm = any(v.get('lm_stats') is not None for v in rec['lc'].values())
+        ds.lm_stats = {n: np.asarray(v['lm_stats']) for n, v in rec['lc'].items()
+                       if v.get('lm_stats') is not None}
+        ds.models = {n: v.get('model') for n, v in rec['lc'].items()}
+        ds.inames_lc, ds.inames_rv = list(rec['lc']), list(rec.get('rv') or {})
+        ds.data = {n: {} for n in ds.inames_lc}
+        ds.rvs = {n: {} for n in ds.inames_rv}
+        ds.index_lc, ds.index_rv = {}, {}
+        with np.load(os.path.join(folder, 'inputs.npz')) as z:
+            for k in z.files:
+                n, q = k.split('__', 1)
+                if n.startswith('rv:'):
+                    if q == 'index':
+                        ds.index_rv[n[3:]] = z[k]
+                    else:
+                        ds.rvs[n[3:]][q] = z[k]
+                elif q == 'index':
+                    ds.index_lc[n] = z[k]
+                else:
+                    ds.data[n][q] = z[k]
+        ds.non_linear = {n: dict(function=f, multiplicative=stored[n]['multiplicative'],
+                                 regressor=None if stored[n].get('regressor') == 'time' else ds.data[n]['N'])
+                         for n, f in given.items()}
+        self = cls.__new__(cls)
+        self.dataset, self.sampler, self.record = ds, rec['sampler'], rec
+        self.out_folder, self.verbose = folder, verbose
+        self.model_options = dict(rec.get('model_options') or {})
+        self.options = dict(rec.get('options') or {})
+        self.model = ds.model(**self.model_options)
+        self._finish(JaxResults.load(folder), new=False)
+        return self
+
+    # ------------------------------------------------------------------
+    # Results
+    # ------------------------------------------------------------------
+    @property
+    def priors(self):
+        return self.dataset.priors
+
+    @property
+    def posteriors(self):
+        """juliet's posterior dict (``posterior_samples``, and ``lnZ``, ``lnZerr`` for
+        nested sampling)."""
+        return self.results.posteriors
+
+    @property
+    def evaluator(self):
+        """Posterior models of the fit (:class:`osiris.evaluate.JaxEvaluator`)."""
+        if self._evaluator is None:
+            from .evaluate import JaxEvaluator
+            self._evaluator = JaxEvaluator(self.model, self.results, index=self.dataset.index_lc)
+        return self._evaluator
+
+    @property
+    def jax_model(self):
+        return self.model
+
+    @property
+    def planet_maps(self):
+        return self.dataset.planet_maps
+
+    def values(self, name):
+        """Posterior samples of ``name`` (group names allowed), its fixed value, or None."""
+        post = self.posteriors['posterior_samples']
+        name = self.dataset.aliases.get(name, name)
+        if name in post:
+            return np.asarray(post[name])
+        p = self.priors.get(name)
+        if p is not None and str(p['distribution']).lower() == 'fixed':
+            return np.atleast_1d(float(np.atleast_1d(p['hyperparameters'])[0]))
+        return None
+
+    def diagnostics(self):
+        """Sampler convergence per parameter (R-hat, ESS; :meth:`JaxResults.diagnostics`)."""
+        return self.results.diagnostics()
+
+    def report(self):
+        """One paragraph on the run, with warnings where convergence is doubtful."""
+        return self.results.report()
+
+    def summary(self, save=True):
+        """Table of parameters: fitted (median and 68% interval), fixed and derived.
+
+        Derived: transit depth ``(Rp/R*)^2`` and eclipse depth (ppm), ``a/R*``
+        from ``rho``, the inclination, eccentricity and omega from other
+        parametrisations, and for a Cowan & Agol phase curve the nightside
+        flux, maximum, minimum and peak-to-peak amplitude (ppm) and the phase
+        offsets of the maximum and minimum (degrees, positive = eastward;
+        :meth:`phase_curve`). Saved to ``<out_folder>/summary.ecsv``.
+        """
+        from astropy.table import Table
+        post = self.posteriors['posterior_samples']
+        rows = []
+
+        def q(v):
+            lo, md, hi = np.percentile(v, [15.865, 50., 84.135])
+            return md, hi - md, md - lo
+
+        for k, v in post.items():
+            if k in ('unnamed', 'loglike'):
+                continue
+            rows.append((k, *q(np.asarray(v)), 'fitted'))
+        for k, p in self.priors.items():
+            if str(p['distribution']).lower() == 'fixed' and k not in post:
+                rows.append((k, float(np.atleast_1d(p['hyperparameters'])[0]), 0., 0., 'fixed'))
+        planets = sorted({k.split('_')[1] for k in list(post) + list(self.priors)
+                          if len(k.split('_')) > 1 and k.split('_')[1][:1] == 'p'
+                          and k.split('_')[1][1:].isdigit()}, key=lambda s: int(s[1:]))
+        for k in list(post):
+            parts = k.split('_')
+            if parts[0] == 'p':
+                rows.append(('depth_' + '_'.join(parts[1:]) + '_ppm',
+                             *q(np.asarray(post[k]) ** 2 * 1e6), 'derived'))
+            if parts[0] == 'fp':
+                rows.append((k + '_ppm', *q(np.asarray(post[k]) * 1e6), 'derived'))
+        for pl in planets:
+            per, rho = self.values(f'P_{pl}'), self.values('rho')
+            a = self.values(f'a_{pl}')
+            if a is None and rho is not None and per is not None:
+                a = rho_to_ar(rho, per)
+                if np.size(a) > 1:
+                    rows.append((f'a_{pl}', *q(a), 'derived'))
+            b = self.values(f'b_{pl}')
+            if a is not None and b is not None and (np.size(a) > 1 or np.size(b) > 1):
+                ecc, om = self._eccentricity(pl)
+                inc = b_to_inc(b, a, ecc=0. if ecc is None else ecc, omega=90. if om is None else om)
+                rows.append((f'inc_{pl}', *q(inc), 'derived'))
+            if self.values(f'ecc_{pl}') is None:
+                for k, v in zip(('ecc', 'omega'), self._eccentricity(pl)):
+                    if np.size(v) > 1:
+                        rows.append((f'{k}_{pl}', *q(v), 'derived'))
+        rows += self._phase_curve_rows(q)
+        rows += self._map_rows()
+        tab = Table(rows=rows, names=('name', 'median', 'err_plus', 'err_minus', 'kind'),
+                    dtype=(str, float, float, float, str))
+        if self.results.lnZ is not None:
+            tab.meta['lnZ'], tab.meta['lnZerr'] = float(self.results.lnZ), float(self.results.lnZerr)
+        tab.meta['sampler'] = self.sampler
+        if save and self.out_folder is not None:
+            tab.write(os.path.join(self.out_folder, 'summary.ecsv'), overwrite=True)
+        return tab
+
+    def _eccentricity(self, planet):
+        """Eccentricity and omega (degrees) of a planet in any parametrisation, or
+        (None, None)."""
+        ecc, om = self.values(f'ecc_{planet}'), self.values(f'omega_{planet}')
+        if ecc is not None:
+            return ecc, om
+        for c, s, power in (('secosomega', 'sesinomega', 2), ('ecosomega', 'esinomega', 1)):
+            c, s = self.values(f'{c}_{planet}'), self.values(f'{s}_{planet}')
+            if c is not None and s is not None:
+                return np.sqrt(c ** 2 + s ** 2) ** power, np.degrees(np.arctan2(s, c))
+        return None, None
+
+    def phase_curve(self, suffix='_p1'):
+        """Posterior samples of the Cowan & Agol phase-curve quantities
+        (:func:`osiris.utils.phase_curve_quantities`) for the priors ``C1<suffix>`` ...
+        (``'_p1'`` or ``'_p1_MIRI'``), or None if the fit has no such phase curve."""
+        vals = [self.values(c + suffix) for c in ('fp', 'C1', 'D1', 'C2', 'D2')]
+        if vals[0] is None or vals[1] is None or vals[2] is None:
+            return None
+        vals = [np.zeros(1) if v is None else v for v in vals]
+        n = max(np.size(v) for v in vals)
+        vals = [np.broadcast_to(v, (n,)) if np.size(v) in (1, n) else v[:n] for v in vals]
+        return phase_curve_quantities(*vals)
+
+    def _phase_curve_rows(self, q):
+        rows = []
+        names = set(self.posteriors['posterior_samples']) | set(self.priors)
+        for sfx in sorted({k[len('C1'):] for k in names if k.split('_')[0] == 'C1'}):
+            pc = self.phase_curve(sfx)
+            if pc is None or np.size(pc['fnight']) < 2:
+                continue
+            for k, label in (('fnight', 'fnight'), ('fmax', 'fmax'), ('fmin', 'fmin'), ('amp', 'pcamp')):
+                rows.append((f'{label}{sfx}_ppm', *q(pc[k] * 1e6), 'derived'))
+            rows.append((f'pcoffset{sfx}_deg', *q(pc['offset']), 'derived'))
+            rows.append((f'pcoffmin{sfx}_deg', *q(pc['offset_min']), 'derived'))
+        return rows
+
+    def planet_map(self, planet='p1', instrument=None, nsamples=2000, step=2.):
+        """Posterior of a fitted planet map (:class:`osiris.maps.MapPosterior`)."""
+        from .maps import map_from_fit
+        key = (planet, instrument, nsamples, step)
+        if self._map_cache is None or self._map_cache[0] is not self.results:
+            self._map_cache = (self.results, {})
+        if key not in self._map_cache[1]:
+            self._map_cache[1][key] = map_from_fit(self, planet=planet, dataset=instrument,
+                                                   nsamples=nsamples, step=step)
+        return self._map_cache[1][key]
+
+    def _map_rows(self):
+        rows = []
+        for pl in sorted(self.planet_maps):
+            s = self.planet_map(pl).summary()
+            for k, label, unit in (('fday', 'fday', 'ppm'), ('fnight', 'fnight', 'ppm'),
+                                   ('fmax', 'fmax', 'ppm'), ('fmin', 'fmin', 'ppm'),
+                                   ('amp', 'pcamp', 'ppm'), ('offset', 'pcoffset', 'deg'),
+                                   ('offset_min', 'pcoffmin', 'deg'), ('hotspot_lon', 'hotspot_lon', 'deg'),
+                                   ('hotspot_lat', 'hotspot_lat', 'deg'),
+                                   ('hotspot_lonmean', 'hotspot_lonmean', 'deg'),
+                                   ('map_min', 'map_min', 'ppm'), ('map_negfrac', 'map_negfrac', '')):
+                rows.append((f'{label}_{pl}' + (f'_{unit}' if unit else ''), *s[k], 'derived'))
+        return rows
+
+    def residuals(self, instrument, nsamples=1000, components=False):
+        """Data, median model and residuals of one light-curve instrument, sorted in time.
+
+        Returns a dict with ``t``, ``y``, ``err``, ``model`` (full model with the GP
+        prediction), ``resid`` and ``index`` (positions in the input arrays). With
+        ``components=True`` also ``planet`` (the planet model alone, 1 out of
+        transit and eclipse) and ``detrended`` (``y - model + planet``).
+        """
+        if instrument not in self.model.names:
+            raise ValueError(f'No light curve {instrument!r} in this fit ({self.model.names}).')
+        ev = self.evaluator
+        t, y, e = ev.data(instrument)
+        r = ev.lc(instrument, nsamples=nsamples, components=components)
+        m = r['model']
+        i = np.argsort(t, kind='stable')
+        out = dict(t=t[i], y=y[i], err=e[i], model=m[i], resid=(y - m)[i],
+                   index=np.asarray(self.dataset.index_lc[instrument])[i])
+        if components:
+            out['planet'] = r['planet'][i]
+            out['detrended'] = (y - m + r['planet'])[i]
+        return out
+
+    def noise(self, bins=(8, 16, 32, 64, 128), save=True):
+        """Noise of the residuals per light-curve instrument.
+
+        Columns: number of points, point-to-point scatter of the residuals
+        (ppm), median error (ppm), fitted jitter ``sigma_w`` (ppm), the ratios
+        ``p2p / err`` and ``p2p / sqrt(err^2 + sigma_w^2)``, and the red-noise
+        factor beta for each bin size (1 = white noise). Saved to
+        ``<out_folder>/noise.ecsv``.
+        """
+        from astropy.table import Table
+        rows = []
+        for n in self.model.names:
+            r = self.residuals(n)
+            p2p = p2p_sigma(r['resid'])
+            err = np.median(r['err'])
+            sw = self.values(self.model.config[n]['sigma_w'])
+            sw = 0. if sw is None else float(np.median(sw)) * 1e-6
+            _, beta = red_noise_beta(r['resid'], bins)
+            rows.append([n, r['t'].size, p2p * 1e6, err * 1e6, sw * 1e6, p2p / err,
+                         p2p / np.sqrt(err ** 2 + sw ** 2)] + list(beta))
+        names = ['instrument', 'n', 'p2p_ppm', 'err_ppm', 'sigma_w_ppm', 'p2p_over_err',
+                 'p2p_over_total'] + [f'beta_{b}' for b in bins]
+        tab = Table(rows=rows, names=names)
+        if save and self.out_folder is not None:
+            tab.write(os.path.join(self.out_folder, 'noise.ecsv'), overwrite=True)
+        return tab
+
+    def rv_residuals(self, instrument, nsamples=1000):
+        """Radial velocities, median model (offset, trend, Keplerians) and residuals of
+        one RV instrument: ``t``, ``rv``, ``err``, ``model``, ``resid``, ``index``."""
+        if instrument not in self.model.rv_names:
+            raise ValueError(f'No RV instrument {instrument!r} in this fit ({self.model.rv_names}).')
+        t, y, e = self.evaluator.rv_data(instrument)
+        m = self.evaluator.rv(instrument, nsamples=nsamples)
+        return dict(t=t, rv=y, err=e, model=m, resid=y - m, index=self.dataset.index_rv[instrument])
+
+    def rv_noise(self, save=True):
+        """Residuals of the radial velocities per instrument (in their unit): number of
+        points, offset ``mu``, rms of the residuals, median error, jitter ``sigma_w`` and
+        the reduced chi2 of the median model with the errors alone and with the jitter.
+        Saved to ``<out_folder>/rv_noise.ecsv``."""
+        from astropy.table import Table
+        if not self.model.rv_names:
+            raise ValueError('This fit has no radial velocities.')
+        rows = []
+        for n in self.model.rv_names:
+            r = self.rv_residuals(n)
+            sw = float(np.median(self.values(f'sigma_w_{n}')))
+            rows.append([n, r['t'].size, float(np.median(self.values(f'mu_{n}'))),
+                         np.std(r['resid']), np.median(r['err']), sw,
+                         np.mean((r['resid'] / r['err']) ** 2),
+                         np.mean(r['resid'] ** 2 / (r['err'] ** 2 + sw ** 2))])
+        tab = Table(rows=rows, names=['instrument', 'n', 'mu', 'rms', 'err', 'sigma_w',
+                                      'chi2_err', 'chi2_total'])
+        if save and self.out_folder is not None:
+            tab.write(os.path.join(self.out_folder, 'rv_noise.ecsv'), overwrite=True)
+        return tab
+
+    def model_comparison(self, evidence=True, save=True, **is_kwargs):
+        """BIC, AIC and (``evidence=True``) ``lnZ`` by importance sampling.
+
+        ``bic = k ln n - 2 ln L_max`` with ``ln L_max`` from the best posterior draw
+        refined with L-BFGS; ``lnZ`` from :func:`osiris.evidence.importance_lnz`
+        (``is_kwargs``: ``nsamples``, ``df``, ``scale``, ``defensive``, ``seed``) with
+        its diagnostics (``is_pareto_k`` above 0.7: unreliable). Compare it with the
+        nested-sampling ``lnZ`` of a ``blackjax-nss`` fit where you can. Saved to
+        ``<out_folder>/model_comparison.json``.
+        """
+        from . import evidence as _ev
+        lnl, _ = _ev.max_loglike(self.model, self.results)
+        out = _ev.bic(self.model, self.results, lnl_max=lnl)
+        out['aic'] = 2. * out['k'] - 2. * lnl
+        if evidence:
+            r = _ev.importance_lnz(self.model, self.results, **is_kwargs)
+            out.update({f'is_{k}' if k != 'lnZ' else 'lnZ_is': v for k, v in r.items()})
+        if self.results.lnZ is not None:
+            out['lnZ_nss'], out['lnZerr_nss'] = float(self.results.lnZ), float(self.results.lnZerr)
+        if save and self.out_folder is not None:
+            with open(os.path.join(self.out_folder, 'model_comparison.json'), 'w') as f:
+                json.dump(out, f, indent=1, default=_jsonable)
+        return out
+
+    def __repr__(self):
+        r = self.results
+        lnz = '' if r.lnZ is None else f', lnZ = {r.lnZ:.3f} +- {r.lnZerr:.3f}'
+        return (f'<osiris.fit {self.sampler}: {len(r.names)} free parameters, {r.nkept} draws'
+                f'{lnz}; {self.out_folder}>')

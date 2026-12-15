@@ -1,0 +1,790 @@
+"""The front end: ``osiris.load``, ``dataset.fit``, the results object and its files (Phase 1).
+
+The fits use short chains on synthetic data; slow ones (nested sampling) are marked.
+The ports of jstark's front-end tests (``test_jaxfit.py``, commit 4b13bd2) keep
+their numbers and tolerances; their inputs are now given to ``osiris.load``
+explicitly (no normalisation, no default priors).
+"""
+import io
+import json
+import os
+import sys
+import warnings
+
+import numpy as np
+import pytest
+
+import jax.numpy as jnp
+
+import osiris
+from osiris import MissingPriorError
+from osiris.models.systematics import ExpRamp, ramp_terms
+from osiris.results import JaxResults
+
+T0 = 2460000.0
+SHORT = dict(nchains=2, nwarmup=200, nsamples=200, progress=False)
+TRUTH = dict(p_p1=0.1, b_p1=0.3, a_p1=10.)
+
+
+def _transit(t, p=0.1, a=10., b=0.3, u=(0.3, 0.2), per=3., t0=T0):
+    import batman
+    pm = batman.TransitParams()
+    pm.t0, pm.per, pm.rp, pm.a, pm.ecc, pm.w = t0, per, p, a, 0., 90.
+    pm.inc = np.degrees(np.arccos(b / a))
+    pm.u, pm.limb_dark = list(u), 'quadratic'
+    return batman.TransitModel(pm, np.asarray(t, float)).light_curve(pm)
+
+
+def _batman_lc(seed=1, n=250, noise=5e-4, t0=T0):
+    """jstark's test light curve: the white light of two channels with ``noise`` each,
+    normalised (``(t, y, err)``)."""
+    rng = np.random.default_rng(seed)
+    t = t0 + np.linspace(-0.12, 0.12, n)
+    f = _transit(t, t0=t0)
+    y = f + rng.normal(0, noise, (n, 2)).mean(axis=1)
+    return t, y, np.full(n, noise / np.sqrt(2.))
+
+
+def _nuisance(*insts):
+    out = {}
+    for n in insts:
+        out.update({f'mdilution_{n}': ('fixed', 1.), f'mflux_{n}': ('normal', [0., 0.1]),
+                    f'sigma_w_{n}': ('loguniform', [0.1, 1e4])})
+    return out
+
+
+def _sampler_priors(inst='V1'):
+    return dict({'P_p1': ('fixed', 3.0), 't0_p1': ('normal', [T0, 0.002]), 'p_p1': ('uniform', [0.05, 0.15]),
+                 'b_p1': ('uniform', [0., 0.9]), 'a_p1': ('uniform', [5., 15.]), 'ecc_p1': ('fixed', 0.),
+                 'omega_p1': ('fixed', 90.), f'q1_{inst}': ('uniform', [0, 1]),
+                 f'q2_{inst}': ('uniform', [0, 1])}, **_nuisance(inst))
+
+
+def _load(tmp_path=None, priors=None, lc=None, **kw):
+    t, y, e = _batman_lc() if lc is None else lc
+    return osiris.load(priors=_sampler_priors() if priors is None else priors, t_lc={'V1': t},
+                       y_lc={'V1': y}, yerr_lc={'V1': e},
+                       out_folder=None if tmp_path is None else str(tmp_path), **kw)
+
+
+def _two_instruments(seed=3):
+    """Instrument A: transit with a linear regressor; B: another transit with an exponential
+    ramp. Shared radius ratio, separate limb darkening."""
+    rng = np.random.default_rng(seed)
+    tA = T0 + np.linspace(-0.15, 0.15, 300)
+    tB = T0 + 3. + np.linspace(-0.15, 0.15, 250)
+    x = rng.normal(0, 1, tA.size)
+    yA = _transit(tA, u=(0.33, 0.22)) + 5e-4 * x + rng.normal(0, 3e-4, tA.size)
+    yB = _transit(tB, u=(0.28, 0.43)) * (1. + 2e-3 * np.exp(-(tB - tB.min()) / 0.02)) \
+        + rng.normal(0, 3e-4, tB.size)
+    pri = {'P_p1': ('fixed', 3.), 't0_p1': ('normal', [T0, 0.01]), 'a_p1': ('uniform', [5, 20]),
+           'b_p1': ('uniform', [0, 1]), 'p_p1_A_B': ('uniform', [0, 0.3]),
+           'q1_A': ('uniform', [0, 1]), 'q2_A': ('uniform', [0, 1]),
+           'q1_B': ('uniform', [0, 1]), 'q2_B': ('uniform', [0, 1]),
+           'ecc_p1': ('fixed', 0.), 'omega_p1': ('fixed', 90.),
+           'theta0_A': ('uniform', [-0.01, 0.01]),
+           'rampamp_B': ('uniform', [-0.01, 0.01]), 'ramptau_B': ('loguniform', [1e-3, 0.1])}
+    pri.update(_nuisance('A', 'B'))
+    data = dict(t_lc={'A': tA, 'B': tB}, y_lc={'A': yA, 'B': yB},
+                yerr_lc={'A': np.full(tA.size, 3e-4), 'B': np.full(tB.size, 3e-4)},
+                linear_regressors_lc={'A': x})
+    truth = dict(p_p1_A_B=0.1, a_p1=10., b_p1=0.3, theta0_A=5e-4, rampamp_B=2e-3, ramptau_B=0.02)
+    return pri, data, truth
+
+
+def _rv_two_planets(seed=5):
+    from osiris.models import orbit
+    rng = np.random.default_rng(seed)
+    truth = dict(P_p1=3.1, t0_p1=T0 + 0.4, K_p1=12., P_p2=11.7, t0_p2=T0 + 2., K_p2=7., mu_H=5., mu_E=-3.)
+
+    def kep(t):
+        t = jnp.asarray(t)
+        return np.asarray(orbit.rv_keplerian(t, truth['t0_p1'], truth['P_p1'], truth['K_p1'], 0., np.pi / 2)
+                          + orbit.rv_keplerian(t, truth['t0_p2'], truth['P_p2'], truth['K_p2'], 0., np.pi / 2))
+
+    t1, t2 = np.sort(T0 + rng.uniform(0, 60, 40)), np.sort(T0 + rng.uniform(0, 60, 30))
+    data = dict(t_rv={'H': t1, 'E': t2},
+                y_rv={'H': kep(t1) + 5. + rng.normal(0, 1.5, t1.size), 'E': kep(t2) - 3. + rng.normal(0, 1.5, t2.size)},
+                yerr_rv={'H': np.full(t1.size, 1.5), 'E': np.full(t2.size, 1.5)})
+    pri = {'P_p1': ('normal', [3.1, 0.01]), 't0_p1': ('normal', [T0 + 0.4, 0.05]), 'K_p1': ('uniform', [0, 50]),
+           'ecc_p1': ('fixed', 0.), 'omega_p1': ('fixed', 90.),
+           'P_p2': ('normal', [11.7, 0.05]), 't0_p2': ('normal', [T0 + 2., 0.2]), 'K_p2': ('uniform', [0, 50]),
+           'ecc_p2': ('fixed', 0.), 'omega_p2': ('fixed', 90.),
+           'mu_H': ('uniform', [-50, 50]), 'mu_E': ('uniform', [-50, 50]),
+           'sigma_w_H': ('loguniform', [0.01, 20]), 'sigma_w_E': ('loguniform', [0.01, 20])}
+    return pri, data, truth
+
+
+def _within(tab, truth, nsigma=4.):
+    for k, v in truth.items():
+        row = tab[tab['name'] == k][0]
+        assert abs(row['median'] - v) < nsigma * max(row['err_plus'], row['err_minus']), (k, v, row)
+
+
+def _draws_fit(dataset, ndraw=30, seed=3):
+    """An ``osiris.fit`` of prior draws that the model accepts (no sampling, no folder)."""
+    jm = dataset.model()
+    ps = jm.prior_set
+    x = np.asarray([q for q in ps.sample(np.random.default_rng(seed), 4 * ndraw)
+                    if np.isfinite(float(jm.log_likelihood(q)))][:ndraw])
+    res = JaxResults('blackjax-nuts', ps.free, x[None], np.zeros((1, len(x))), stats={})
+    fo = osiris.fit.__new__(osiris.fit)
+    fo.dataset, fo.model, fo.sampler, fo.out_folder, fo.verbose = dataset, jm, 'blackjax-nuts', None, False
+    fo._finish(res, new=False)
+    return fo
+
+
+# ----------------------------------------------------------------------
+# Priors: every missing one at once, with suggestions
+# ----------------------------------------------------------------------
+def test_missing_priors_are_listed_with_suggestions():
+    pri, data, _ = _two_instruments()
+    bad = {k: v for k, v in pri.items() if k not in ('sigma_w_A', 'theta0_A', 'ramptau_B', 'mflux_B', 'a_p1')}
+    with pytest.raises(MissingPriorError) as err:
+        osiris.load(priors=bad, **data)
+    e = err.value
+    assert set(e.missing) == {'sigma_w_A', 'theta0_A', 'ramptau_B', 'mflux_B', 'a_p1'}
+    assert e.suggested['sigma_w_A'] == ('loguniform', [0.1, 1e4])
+    assert e.suggested['ramptau_B'][0] == 'loguniform' and 'a_p1' not in e.suggested
+    for k in e.missing:
+        assert k in str(e)
+    # the suggestions complete the priors
+    osiris.load(priors=dict(bad, a_p1=('uniform', [5., 20.]), **e.suggested), **data)
+    # as in juliet, q1 alone with one law for all instruments is the linear law; with laws
+    # per instrument, the law's coefficients are needed
+    del bad['q2_A']
+    with pytest.raises(MissingPriorError) as err:
+        osiris.load(priors=bad, ld_laws='A-quadratic,B-quadratic', **data)
+    assert 'q2_A' in err.value.missing and err.value.suggested['q2_A'] == ('uniform', [0., 1.])
+    # GP variables of a regressor without GP priors; RV offsets and jitters from the data
+    t, y, err_ = _batman_lc()
+    rv = dict(t_rv={'H': t}, y_rv={'H': np.zeros(t.size)}, yerr_rv={'H': np.ones(t.size)})
+    with pytest.raises(MissingPriorError) as err:
+        osiris.load(priors=dict(_sampler_priors(), K_p1=('uniform', [0, 10])), t_lc={'V1': t},
+                    y_lc={'V1': y}, yerr_lc={'V1': err_}, GP_regressors_lc={'V1': t}, **rv)
+    assert {'GP_sigma_V1', 'GP_rho_V1', 'mu_H', 'sigma_w_H'} == set(err.value.missing)
+    assert set(err.value.suggested) == set(err.value.missing)
+    # a GP kernel with a missing variable
+    with pytest.raises(MissingPriorError) as err:
+        _load(priors=dict(_sampler_priors(), GP_S0_V1=('loguniform', [1e-10, 1e-4]),
+                          GP_omega0_V1=('loguniform', [1., 100.])), GP_regressors_lc={'V1': t})
+    assert set(err.value.missing) == {'GP_Q_V1'}
+    # planet parameters of a planet without b_ or r1_ (juliet ignores them)
+    with pytest.raises(MissingPriorError, match='b_p2'):
+        _load(priors=dict(_sampler_priors(), p_p2=('uniform', [0., 0.1]), P_p2=('fixed', 5.)))
+
+
+def test_eclipse_priors_fp_and_t_secondary():
+    """A missing fp is an error (decision D8; juliet uses 100 ppm); eclipses need t_secondary
+    unless light_travel_delay is on (checked by fit, which knows that option)."""
+    t = T0 + 1.5 + np.linspace(-0.15, 0.15, 200)
+    pri = {'P_p1': ('fixed', 3.), 't0_p1': ('fixed', T0), 'p_p1': ('fixed', 0.1), 'b_p1': ('fixed', 0.3),
+           'a_p1': ('fixed', 10.), 'ecc_p1': ('fixed', 0.), 'omega_p1': ('fixed', 90.),
+           'P_p2': ('fixed', 7.), 't0_p2': ('fixed', T0 + 1.), 'p_p2': ('fixed', 0.05), 'b_p2': ('fixed', 0.1),
+           'a_p2': ('fixed', 20.), 'ecc_p2': ('fixed', 0.), 'omega_p2': ('fixed', 90.),
+           'fp_p1': ('uniform', [0., 1e-3])}
+    pri.update(_nuisance('E'))
+    data = dict(t_lc={'E': t}, y_lc={'E': np.ones(t.size)}, yerr_lc={'E': np.full(t.size, 1e-4)})
+    with pytest.raises(MissingPriorError) as err:
+        osiris.load(priors=pri, **data)
+    assert set(err.value.missing) == {'fp_p2'}
+    pri['fp_p2'] = ('uniform', [0., 1e-3])
+    ds = osiris.load(priors=pri, **data)
+    with pytest.raises(MissingPriorError) as err:
+        ds.fit(nchains=1, nwarmup=5, nsamples=5)
+    assert set(err.value.missing) == {'t_secondary_p1', 't_secondary_p2'}
+    assert err.value.suggested['t_secondary_p1'] == ('normal', [T0 + 1.5, 0.01])
+    ds.model(light_travel_delay=True, stellar_radius=1.)          # no t_secondary needed
+
+
+def test_ramp_priors():
+    """Ramps are switched on by their priors (decision D9)."""
+    assert ramp_terms({'rampamp_B': 1, 'ramptau_B': 1}, 'B') == ([('rampamp_B', 'ramptau_B')], [])
+    pri = {'rampamp1_B': 1, 'ramptau1_B_C': 1, 'rampamp2_B': 1, 'ramptau2_B': 1}
+    assert ramp_terms(pri, 'B')[0] == [('rampamp1_B', 'ramptau1_B_C'), ('rampamp2_B', 'ramptau2_B')]
+    assert ramp_terms(pri, 'C')[0] == [('rampamp1_C', 'ramptau1_B_C')]          # amplitude missing
+    assert 'without gaps' in ramp_terms({'rampamp1_B': 1, 'ramptau1_B': 1, 'rampamp3_B': 1,
+                                         'ramptau3_B': 1}, 'B')[1][0]
+    assert 'mixed' in ramp_terms({'rampamp_B': 1, 'ramptau_B': 1, 'rampamp1_B': 1, 'ramptau1_B': 1}, 'B')[1][0]
+    assert 'several' in ramp_terms({'rampamp_B': 1, 'rampamp_B_C': 1, 'ramptau_B': 1}, 'B')[1][0]
+    assert ramp_terms({'rampamp_C': 1}, 'B') == ([], [])
+    # through load: a missing partner is a missing prior, a gap an error
+    t, y, e = _batman_lc()
+    with pytest.raises(MissingPriorError) as err:
+        _load(priors=dict(_sampler_priors(), rampamp1_V1=('uniform', [-0.01, 0.01]),
+                          rampamp2_V1=('uniform', [-0.01, 0.01]), ramptau2_V1=('fixed', 0.01)))
+    assert set(err.value.missing) == {'ramptau1_V1'}
+    with pytest.raises(MissingPriorError, match='without gaps'):
+        _load(priors=dict(_sampler_priors(), rampamp2_V1=('uniform', [-0.01, 0.01]),
+                          ramptau2_V1=('fixed', 0.01)))
+    r = ExpRamp('V1', {'rampamp1_V1': 0, 'ramptau1_V1': 0, 'rampamp2_V1': 0, 'ramptau2_V1': 0})
+    x = np.linspace(0, 0.1, 5)
+    pv = dict(rampamp1_V1=1e-3, ramptau1_V1=0.01, rampamp2_V1=-2e-3, ramptau2_V1=0.05)
+    assert np.allclose(r(x, pv), 1 + 1e-3 * np.exp(-x / 0.01) - 2e-3 * np.exp(-x / 0.05), rtol=1e-15)
+
+
+def nl_mult(x, pv):
+    return 1. + pv['amp_V1'] * jnp.sin(2. * jnp.pi * x / 0.05)
+
+
+def nl_add(x, pv):
+    return pv['amp_V1'] * x[:, 0] + pv['off_V1'] * x[:, 1]
+
+
+@pytest.mark.parametrize('form', ['ramp', 'ramp_mult', 'ramp_add'])
+def test_ramp_and_non_linear_forms_against_numpy(form):
+    """``(M + lin) * ramp``, ``(M + lin) * ramp * f``, ``(M + lin) * ramp + f``."""
+    rng = np.random.default_rng(2)
+    t, y, e = _batman_lc()
+    X = rng.normal(0, 1, (t.size, 2))
+    pri = dict(_sampler_priors(), rampamp1_V1=('uniform', [-0.01, 0.01]), ramptau1_V1=('loguniform', [1e-3, 0.1]),
+               rampamp2_V1=('uniform', [-0.01, 0.01]), ramptau2_V1=('loguniform', [1e-3, 0.1]),
+               theta0_V1=('uniform', [-1e-3, 1e-3]), theta1_V1=('uniform', [-1e-3, 1e-3]),
+               mdilution_V1=('uniform', [0.8, 1.]), mflux_V1=('normal', [0., 1e-3]))
+    nlf = None
+    N = None
+    if form == 'ramp_mult':
+        pri['amp_V1'] = ('uniform', [-1e-3, 1e-3])
+        nlf = {'V1': {'function': nl_mult, 'multiplicative': True}}
+        N = t
+    elif form == 'ramp_add':
+        pri.update(amp_V1=('uniform', [-1e-3, 1e-3]), off_V1=('uniform', [-1e-3, 1e-3]))
+        N = rng.normal(0, 1, (t.size, 2))
+        nlf = {'V1': {'function': nl_add, 'regressor': N}}
+    ds = _load(priors=pri, linear_regressors_lc={'V1': X}, non_linear_functions=nlf)
+    jm = ds.model()
+    ps = jm.prior_set
+    ramp = ExpRamp('V1', jm.priors)
+    for x in ps.sample(np.random.default_rng(4), 10):
+        pv = {k: float(v) for k, v in ps.as_dict(x).items()}
+        c = jm.evaluate(x, 'V1')
+        D, mf = pv['mdilution_V1'], pv['mflux_V1']
+        M = (c['planet'] * D + 1. - D) / (1. + D * mf)
+        ref = (M + X @ [pv['theta0_V1'], pv['theta1_V1']]) * ramp(t - t.min(), pv)
+        if form == 'ramp_mult':
+            ref = ref * (1. + pv['amp_V1'] * np.sin(2. * np.pi * N / 0.05))
+        elif form == 'ramp_add':
+            ref = ref + pv['amp_V1'] * N[:, 0] + pv['off_V1'] * N[:, 1]
+        assert np.max(np.abs(c['model'] - ref)) < 1e-14
+
+
+def np_mult(x, pv):                          # NumPy applied to a parameter: cannot be traced by JAX
+    return 1. + np.float64(pv['amp_V1']) * np.sin(x)
+
+
+def test_non_linear_functions_through_the_front_end(tmp_path):
+    """Functions must use jax.numpy (TypeError at the fit); parameters they use without a
+    prior are listed with the other missing priors; a fit without out_folder writes nothing."""
+    with pytest.raises(MissingPriorError) as err:
+        _load(non_linear_functions={'V1': {'function': nl_mult, 'multiplicative': True}})
+    assert set(err.value.missing) == {'amp_V1'} and 'non-linear function of V1' in str(err.value)
+    pri = dict(_sampler_priors(), amp_V1=('uniform', [-1e-3, 1e-3]))
+    ds = _load(priors=pri, non_linear_functions={'V1': {'function': np_mult, 'multiplicative': True}})
+    with pytest.raises(TypeError, match='jax.numpy'):
+        ds.fit(sampler='blackjax-nuts', nchains=1, nwarmup=20, nsamples=10, progress=False)
+    ds = _load(priors=pri, non_linear_functions={'V1': {'function': nl_mult, 'multiplicative': True}})
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        res = ds.fit(sampler='blackjax-nuts', nchains=1, nwarmup=20, nsamples=10, progress=False)
+    assert res.out_folder is None and len(res.summary()) > 0 and res.lc.evaluate('V1').shape == (250,)
+    assert os.listdir(tmp_path) == []
+
+
+def test_missing_c2_d2_are_zero():
+    t = T0 + np.linspace(-1.6, 1.6, 400)
+    base = {'P_p1': ('fixed', 3.), 't0_p1': ('fixed', T0), 'p_p1': ('fixed', 0.1), 'b_p1': ('fixed', 0.3),
+            'a_p1': ('fixed', 8.), 'ecc_p1': ('fixed', 0.), 'omega_p1': ('fixed', 90.),
+            'q1_V1': ('fixed', 0.3), 'q2_V1': ('fixed', 0.3), 't_secondary_p1': ('fixed', T0 + 1.5),
+            'fp_p1': ('uniform', [0., 1e-3]), 'C1_p1': ('uniform', [0., 3e-4]), 'D1_p1': ('uniform', [-1e-4, 1e-4])}
+    base.update(_nuisance('V1'))
+    lc = (t, np.ones(t.size), np.full(t.size, 1e-4))
+    m1 = _load(priors=base, lc=lc).model()
+    m2 = _load(priors=dict(base, C2_p1=('fixed', 0.), D2_p1=('fixed', 0.)), lc=lc).model()
+    assert m1.prior_set.free == m2.prior_set.free
+    for x in m1.prior_set.sample(np.random.default_rng(0), 5):
+        assert np.array_equal(m1.evaluate(x, 'V1')['model'], m2.evaluate(x, 'V1')['model'])
+
+
+def test_fixed_t_secondary_places_the_eclipse():
+    """juliet (batman) puts the eclipse of a fixed t_secondary at the time implied by t0 when the
+    orbit varies (jstark refused it); osiris puts it at t_secondary."""
+    per, tsec = 3., T0 + 1.5 + 0.02
+    t = T0 + 1.5 + np.linspace(-0.2, 0.2, 4001)
+    pri = {'P_p1': ('fixed', per), 't0_p1': ('fixed', T0), 'p_p1': ('fixed', 0.1),
+           'b_p1': ('uniform', [0., 0.7]), 'a_p1': ('uniform', [6., 14.]), 'ecc_p1': ('fixed', 0.),
+           'omega_p1': ('fixed', 90.), 'fp_p1': ('fixed', 1e-3), 't_secondary_p1': ('fixed', tsec)}
+    pri.update(_nuisance('E'))
+    jm = osiris.load(priors=pri, t_lc={'E': t}, y_lc={'E': np.ones(t.size)},
+                     yerr_lc={'E': np.full(t.size, 1e-4)}).model()
+    for x in jm.prior_set.sample(np.random.default_rng(1), 8):
+        m = jm.evaluate(x, 'E')['planet']
+        dark = t[m < 1. + 1e-3 - 1e-9]                      # some of the planet is hidden
+        assert dark.size > 10
+        assert abs(0.5 * (dark.min() + dark.max()) - tsec) < 1e-4, (x, dark.min(), dark.max())
+
+
+# ----------------------------------------------------------------------
+# load: inputs, checks, files
+# ----------------------------------------------------------------------
+def test_load_inputs_and_checks(tmp_path):
+    rng = np.random.default_rng(0)
+    t, y, e = _batman_lc()
+    y = y.copy()
+    y[[5, 17]] = np.nan
+    g = rng.permutation(t)                         # an unsorted GP regressor
+    pri = dict(_sampler_priors(), GP_sigma_V1=('loguniform', [1e-5, 1e-2]), GP_rho_V1=('loguniform', [1e-3, 1.]))
+    with pytest.warns(UserWarning, match='2 of 250 points'):
+        ds = _load(priors=pri, lc=(t, y, e), GP_regressors_lc={'V1': g})
+    d = ds.data['V1']
+    assert d['t'].size == 248 and np.all(np.diff(d['G']) >= 0)
+    idx = ds.index_lc['V1']
+    assert np.array_equal(d['G'], g[idx]) and np.array_equal(d['t'], t[idx]) and 5 not in idx
+    # no normalisation, no standardisation (decision D3); standardise_lm is opt-in
+    X = rng.normal(3., 2., (t.size, 1))
+    pri1 = dict(_sampler_priors(), theta0_V1=('uniform', [-1, 1]))
+    ds = _load(priors=pri1, linear_regressors_lc={'V1': X})
+    assert np.array_equal(ds.data['V1']['X'], X) and np.array_equal(ds.data['V1']['y'], _batman_lc()[1])
+    ds = _load(priors=pri1, linear_regressors_lc={'V1': X}, standardise_lm=True)
+    assert abs(ds.data['V1']['X'].mean()) < 1e-12 and abs(ds.data['V1']['X'].std() - 1.) < 1e-12
+    # errors
+    for kw in (dict(matern_eps=0.01), dict(starting_point={}), dict(george_hodlr=True), dict(nope=1)):
+        with pytest.raises(TypeError):
+            _load(**kw)
+    with pytest.raises(ValueError, match='unknown instrument'):
+        _load(linear_regressors_lc={'V2': X})
+    with pytest.raises(ValueError, match='letters and digits'):
+        osiris.load(priors=_sampler_priors(), t_lc={'V_1': t}, y_lc={'V_1': y}, yerr_lc={'V_1': e})
+    with pytest.raises(ValueError, match='linear regressor'):
+        _load(priors=dict(pri1, theta1_V1=('uniform', [-1, 1])), linear_regressors_lc={'V1': X})
+    with pytest.raises(NotImplementedError, match='radial velocities'):
+        osiris.load(priors=_sampler_priors(), t_rv={'H': t}, y_rv={'H': y}, yerr_rv={'H': e},
+                    GP_regressors_rv={'H': t})
+    with pytest.warns(UserWarning, match='not supersampled'):
+        tl = T0 + np.arange(-0.2, 0.2, 0.01)
+        _load(lc=(tl, np.ones(tl.size), np.full(tl.size, 1e-3)))
+    with pytest.warns(UserWarning, match='not in this fit'):
+        _load(priors=dict(_sampler_priors(), q1_V9=('uniform', [0, 1])))
+    # groups: a shared parameter and options per group; limb-darkening laws per instrument
+    lc2 = _batman_lc(seed=2)
+    pri = _sampler_priors('W')                    # limb darkening, offset, jitter shared by the group
+    ds = osiris.load(priors=pri, t_lc={'V1': t, 'V2': lc2[0]}, y_lc={'V1': _batman_lc()[1], 'V2': lc2[1]},
+                     yerr_lc={'V1': e, 'V2': lc2[2]}, groups={'W': ['V1', 'V2']},
+                     ld_laws={'W': 'squareroot'}, lc_instrument_supersamp=['W'], lc_n_supersamp=[3],
+                     lc_exptime_supersamp=[0.001])
+    assert 'q1_V1_V2' in ds.priors and ds.aliases['q1_W'] == 'q1_V1_V2'
+    assert ds._ld_string() == 'V1-squareroot,V2-squareroot'
+    assert ds.supersample == {'V1': (3, 0.001), 'V2': (3, 0.001)}
+    assert ds.model().config['V2']['law'] == 'squareroot'
+
+
+def test_input_files_round_trip(tmp_path):
+    """The text files of out_folder rebuild the same dataset (osiris.load(input_folder=...)),
+    and juliet's own files are read (lc.dat with linear regressors in extra columns)."""
+    rng = np.random.default_rng(1)
+    t, y, e = _batman_lc()
+    X = rng.normal(0, 1, (t.size, 2)) * np.pi
+    G = np.sort(rng.uniform(0, 1, t.size)) * 1e-3 + 1. / 3.
+    pri = dict(_sampler_priors(), theta0_V1=('uniform', [-1, 1]), theta1_V1=('normal', [0., 1. / 3.]),
+               GP_sigma_V1=('loguniform', [1e-5, 1e-2]), GP_rho_V1=('loguniform', [1e-3, 1.]),
+               K_p1=('uniform', [0., 100.]), mu_H=('uniform', [-10, 10]), sigma_w_H=('loguniform', [1e-2, 10]))
+    rvt = T0 + np.sort(rng.uniform(0, 30, 20))
+    rv = dict(t_rv={'H': rvt}, y_rv={'H': rng.normal(0, 3, 20)}, yerr_rv={'H': np.full(20, 2. / 3.)})
+    ds = osiris.load(priors=pri, t_lc={'V1': t}, y_lc={'V1': y}, yerr_lc={'V1': e},
+                     linear_regressors_lc={'V1': X}, GP_regressors_lc={'V1': G}, out_folder=str(tmp_path), **rv)
+    for f in ('lc.txt', 'rvs.txt', 'priors.txt', 'LM_lc_regressors.txt', 'GP_lc_regressors.txt'):
+        assert os.path.isfile(tmp_path / f), f
+    back = osiris.load(input_folder=str(tmp_path))
+    assert back.fingerprint() == ds.fingerprint()
+    assert back.priors == {k: {'distribution': v['distribution'],
+                               'hyperparameters': (float(v['hyperparameters']) if v['distribution'] == 'fixed'
+                                                   else [float(h) for h in v['hyperparameters']])}
+                           for k, v in ds.priors.items()}
+    for k in ('t', 'y', 'e', 'X', 'G'):
+        assert np.array_equal(back.data['V1'][k], ds.data['V1'][k]), k
+    for k in ('t', 'rv', 'err'):
+        assert np.array_equal(back.rvs['H'][k], ds.rvs['H'][k])
+    # juliet's lc.dat format: linear regressors in the columns after the instrument
+    with open(tmp_path / 'juliet_lc.dat', 'w') as f:
+        for i in range(t.size):
+            f.write(f'{t[i]:.10f} {y[i]:.10f} {e[i]:.10f} V1 {X[i, 0]:.10f} {X[i, 1]:.10f}\n')
+    jd = osiris.load(priors=str(tmp_path / 'priors.txt'), lcfilename=str(tmp_path / 'juliet_lc.dat'),
+                     GPlceparamfile=str(tmp_path / 'GP_lc_regressors.txt'), **rv)
+    assert np.allclose(jd.data['V1']['X'], X, rtol=0, atol=1e-10) and jd.data['V1']['G'].ndim == 1
+
+
+@pytest.mark.reference
+def test_posteriors_text_r1r2():
+    """juliet's posteriors.dat rows, incl. the derived p, b, inc of r1/r2 (needs pl, pu),
+    and the same numbers as juliet's writepp for the same draws."""
+    from osiris.io import posteriors_to_text
+    rng = np.random.default_rng(1)
+    post = {'t0_p1': rng.normal(T0, 1e-4, 4001), 'r1_p1': rng.uniform(0.3, 0.6, 4001),
+            'r2_p1': rng.uniform(0.05, 0.15, 4001), 'loglike': rng.normal(size=4001)}
+    pri = {'P_p1': dict(distribution='fixed', hyperparameters=3.), 'a_p1': dict(distribution='fixed', hyperparameters=10.)}
+    txt = posteriors_to_text(post, pri, 0., 1.)
+    tab = np.genfromtxt(io.StringIO(txt), dtype=None, encoding=None)
+    assert [str(r[0]) for r in tab] == ['t0_p1', 'r1_p1', 'r2_p1', 'p_p1', 'b_p1', 'inc_p1']
+    assert abs(tab[0][1] - np.median(post['t0_p1'])) < 1e-5 and tab[0][2] > 0 and tab[0][3] > 0
+    juliet = pytest.importorskip('juliet')
+
+    class Buffer(io.StringIO):
+        def close(self):                         # writepp closes its file
+            pass
+
+    buf = Buffer()
+    juliet.utils.writepp(buf, {'posterior_samples': post, 'pl': 0., 'pu': 1.}, pri)
+    assert buf.getvalue() == txt
+    # rho, secosomega: a_ and ecc_, omega_ rows
+    post = {'rho': rng.normal(2000., 50., 3001), 'P_p1': rng.normal(3., 1e-4, 3001),
+            'b_p1': rng.uniform(0., 0.5, 3001), 'secosomega_p1': rng.normal(0.1, 0.01, 3001),
+            'sesinomega_p1': rng.normal(0.2, 0.01, 3001)}
+    txt = posteriors_to_text(post, {}, 0., 1.)
+    names = [ln.split()[0] for ln in txt.splitlines()[1:]]
+    assert names == ['rho', 'P_p1', 'a_p1', 'b_p1', 'inc_p1', 'secosomega_p1', 'ecc_p1', 'omega_p1', 'sesinomega_p1']
+    buf = Buffer()
+    juliet.utils.writepp(buf, {'posterior_samples': post}, {})
+    ref = {ln.split()[0]: ln for ln in buf.getvalue().splitlines()[1:]}
+    for ln in txt.splitlines()[1:]:
+        if ln.split()[0] in ref:
+            assert ln == ref[ln.split()[0]]
+    # too few draws for juliet's order statistics: percentiles
+    short = posteriors_to_text({'p_p1': np.array([0.1, 0.11, 0.12])}, {})
+    assert 'p_p1' in short
+
+
+def test_fit_errors_before_the_folder_is_touched(tmp_path):
+    ds = _load(tmp_path)
+    assert not os.path.isfile(tmp_path / 'fit.json') and os.path.isfile(tmp_path / 'lc.txt')
+    with pytest.raises(TypeError, match='Unknown option'):
+        ds.fit(sampler='blackjax-nuts', nsample=10)
+    with pytest.raises(TypeError, match='Unknown option'):
+        ds.fit(sampler='blackjax-nss', nchains=2)
+    with pytest.raises(TypeError, match='juliet sampler options'):
+        ds.fit(sampler='blackjax-nuts', nthreads=4)
+    with pytest.raises(TypeError, match='juliet sampler options'):
+        ds.fit(sampler='blackjax-nss', dynesty_bound='multi')
+    with pytest.raises(ValueError, match='Unknown sampler'):
+        ds.fit(sampler='dynesty')
+    with pytest.raises(NotImplementedError, match='TTV'):
+        _load(priors=dict(_sampler_priors(), dt_p1_V1_1=('normal', [0., 0.01])))
+    assert not os.path.isfile(tmp_path / 'fit.json')
+
+
+# ----------------------------------------------------------------------
+# evaluate: juliet's arguments and numbers
+# ----------------------------------------------------------------------
+@pytest.mark.reference
+def test_lc_evaluate_against_juliet(tmp_path):
+    """``results.lc.evaluate`` against juliet's ``evaluate_model`` for the same draws: a transit
+    with a linear model and a Matern GP, at the data and at other times, with the 68% band,
+    the components and the planet model alone."""
+    juliet = pytest.importorskip('juliet')
+    rng = np.random.default_rng(2)
+    t = T0 + np.linspace(-0.12, 0.12, 200)
+    x = rng.normal(0, 1, t.size)
+    y = (1 + 3e-4 * x + np.cumsum(rng.normal(0, 3e-5, t.size)) + rng.normal(0, 3e-4, t.size)) \
+        * (1 - 0.01 * (np.abs(t - T0) < 0.04))
+    e = np.full(t.size, 3e-4)
+    pri = dict(_sampler_priors(), mflux_V1=('normal', [0, 1e-3]), sigma_w_V1=('loguniform', [1, 1e3]),
+               theta0_V1=('uniform', [-1e-3, 1e-3]), GP_sigma_V1=('loguniform', [1e-5, 1e-3]),
+               GP_rho_V1=('loguniform', [1e-2, 1.]))
+    ds = osiris.load(priors=pri, t_lc={'V1': t}, y_lc={'V1': y}, yerr_lc={'V1': e},
+                     linear_regressors_lc={'V1': x}, GP_regressors_lc={'V1': t})
+    fo = _draws_fit(ds)
+    jd = juliet.load(priors={k: {'distribution': v[0], 'hyperparameters': v[1]} for k, v in pri.items()},
+                     t_lc={'V1': t}, y_lc={'V1': y}, yerr_lc={'V1': e}, linear_regressors_lc={'V1': x[:, None]},
+                     GP_regressors_lc={'V1': t}, out_folder=str(tmp_path), verbose=False)
+    jl = sys.modules['juliet.fit'].model(jd, modeltype='lc', pl=0., pu=1., ecclim=1., log_like_calc=False)
+    post = dict(fo.posteriors['posterior_samples'])
+    n = len(post['loglike'])
+    post.update({k: np.full(n, v[1]) for k, v in pri.items() if v[0] == 'fixed'})
+    kw = dict(instrument='V1', parameter_values=post, all_samples=True)
+    ref = jl.evaluate_model(return_err=True, return_components=True, **kw)
+    out = fo.lc.evaluate(return_err=True, return_components=True, **kw)
+    tol = 2e-8                                     # batman's quadratic transits (notes 5.10)
+    for a, b in zip(ref[:3], out[:3]):
+        assert np.max(np.abs(a - b)) < tol
+    assert set(ref[3]) | {'gp'} == set(out[3])
+    for k in ref[3]:
+        assert np.max(np.abs(np.asarray(ref[3][k]) - out[3][k])) < tol, k
+    for k in ('deterministic', 'GP'):
+        assert np.max(np.abs(jl.model['V1'][k] - fo.lc.model['V1'][k])) < tol, k
+    tt = np.linspace(t.min() - 0.02, t.max() + 0.02, 77)
+    xt = rng.normal(0, 1, tt.size)
+    a = jl.evaluate_model(t=tt, GPregressors=tt, LMregressors=xt[:, None], **kw)
+    assert np.max(np.abs(a - fo.lc.evaluate(t=tt, GPregressors=tt, LMregressors=xt, **kw))) < tol
+    a = jl.evaluate_model(evaluate_transit=True, **kw)
+    assert np.max(np.abs(a - fo.lc.evaluate(evaluate_transit=True, **kw))) < tol
+    # samples first, single parameter values, the posterior draws by default
+    s, m = fo.lc.evaluate(return_samples=True, **kw)
+    assert s.shape == (n, t.size) and np.array_equal(m, np.nanmedian(s, axis=0))
+    one = fo.lc.evaluate('V1', parameter_values={k: v[3] for k, v in post.items()})
+    assert np.max(np.abs(one - s[3])) < 1e-12
+    assert np.array_equal(fo.lc.evaluate('V1', nsamples=10), fo.lc.evaluate('V1', nsamples=10))
+    with pytest.raises(ValueError, match='LMregressors'):
+        fo.lc.evaluate('V1', t=tt, GPregressors=tt)
+
+
+@pytest.mark.reference
+def test_rv_evaluate_against_juliet(tmp_path, monkeypatch):
+    juliet = pytest.importorskip('juliet')
+    import radvel.kepler
+    from test_models import _converged_kepler
+    monkeypatch.setattr(radvel.kepler, 'kepler', _converged_kepler)
+    pri, data, _ = _rv_two_planets()
+    pri.update(ecc_p1=('uniform', [0., 0.4]), omega_p1=('uniform', [0., 360.]),
+               rv_slope=('uniform', [-0.1, 0.1]), rv_intercept=('fixed', 0.))
+    ds = osiris.load(priors=pri, **data)
+    fo = _draws_fit(ds)
+    jd = juliet.load(priors={k: {'distribution': v[0], 'hyperparameters': v[1]} for k, v in pri.items()},
+                     out_folder=str(tmp_path), verbose=False, **data)
+    ta = 0.5 * (min(v.min() for v in data['t_rv'].values()) + max(v.max() for v in data['t_rv'].values()))
+    fo.model.ta = ta
+    jr = sys.modules['juliet.fit'].model(jd, modeltype='rv', pl=0., pu=1., ecclim=1., ta=ta, log_like_calc=False)
+    post = dict(fo.posteriors['posterior_samples'])
+    n = len(post['loglike'])
+    post.update({k: np.full(n, v[1]) for k, v in pri.items() if v[0] == 'fixed'})
+    kw = dict(instrument='E', parameter_values=post, all_samples=True)
+    ref = jr.evaluate_model(return_err=True, **kw)
+    out = fo.rv.evaluate(return_err=True, **kw)
+    for a, b in zip(ref, out):
+        assert np.max(np.abs(a - b)) < 1e-8
+    tt = np.linspace(T0 - 5., T0 + 70., 50)
+    assert np.max(np.abs(jr.evaluate_model(t=tt, **kw) - fo.rv.evaluate(t=tt, **kw))) < 1e-8
+    # components (juliet 2.2.10 cannot return them with several RV instruments: one here)
+    one = {k: {'H': v['H']} for k, v in data.items()}
+    pri1 = {k: v for k, v in pri.items() if not k.endswith('_E')}
+    fo1 = _draws_fit(osiris.load(priors=pri1, **one))
+    jd1 = juliet.load(priors={k: {'distribution': v[0], 'hyperparameters': v[1]} for k, v in pri1.items()},
+                      out_folder=str(tmp_path / 'one'), verbose=False, **one)
+    jr1 = sys.modules['juliet.fit'].model(jd1, modeltype='rv', pl=0., pu=1., ecclim=1., ta=fo1.model.ta,
+                                          log_like_calc=False)
+    post = dict(fo1.posteriors['posterior_samples'])
+    n = len(post['loglike'])
+    post.update({k: np.full(n, v[1]) for k, v in pri1.items() if v[0] == 'fixed'})
+    kw = dict(instrument='H', parameter_values=post, all_samples=True, return_components=True)
+    ref, out = jr1.evaluate_model(**kw), fo1.rv.evaluate(**kw)
+    assert np.max(np.abs(ref[0] - out[0])) < 1e-8
+    for k in ('p1', 'p2', 'keplerian', 'trend', 'mu'):
+        assert np.max(np.abs(np.asarray(ref[1][k]) - out[1][k])) < 1e-8, k
+
+
+# ----------------------------------------------------------------------
+# Fits
+# ----------------------------------------------------------------------
+@pytest.mark.parametrize('sampler', ['blackjax_nuts', pytest.param('numpyro-nuts', marks=pytest.mark.slow)])
+def test_fit_recovers_and_reloads(tmp_path, monkeypatch, sampler):
+    """Two instruments (shared p, separate limb darkening, a linear regressor, a ramp): the truth
+    is recovered; fit.load gives the same posteriors and models; the same fit again loads
+    instead of running; a changed fit raises; overwrite=True runs again."""
+    pri, data, truth = _two_instruments()
+    ds = osiris.load(priors=pri, out_folder=str(tmp_path), **data)
+    res = ds.fit(sampler=sampler, **SHORT)
+    name = sampler.replace('_', '-')
+    assert res.sampler == name and res.results.samples.shape == (2, 200, len(res.results.names))
+    assert res.results.names == ds.model().prior_set.free
+    tab = res.summary()
+    _within(tab, truth)
+    assert tab.meta['sampler'] == name and os.path.isfile(tmp_path / 'summary.ecsv')
+    rec = json.load(open(tmp_path / 'fit.json'))
+    assert rec['sampler'] == name and rec['lc']['B']['n_fit'] == 250
+    # juliet-style text files: every prior; medians and 68% intervals as in the summary
+    rows = [ln.split() for ln in open(tmp_path / 'priors.txt') if ln.strip() and not ln.startswith('#')]
+    assert [r[0] for r in rows] == list(ds.priors)
+    post = np.genfromtxt(tmp_path / 'posteriors.txt', dtype=None, encoding=None, comments='#')
+    names = [str(r[0]) for r in post]
+    assert [k for k in names if k != 'inc_p1'] == res.results.names
+    assert names[names.index('b_p1') + 1] == 'inc_p1'           # derived row after b
+    for r in post:
+        if str(r[0]) == 'inc_p1':
+            continue
+        row = tab[tab['name'] == str(r[0])][0]
+        assert abs(r[1] - row['median']) < 0.2 * row['err_plus']
+        assert np.allclose([r[2], r[3]], [row['err_plus'], row['err_minus']], rtol=0.2)
+    diag = res.diagnostics()
+    assert np.all(np.isfinite(diag['rhat'])) and diag.meta['nchains'] == 2 and name in res.report()
+    # residuals, noise, evaluate
+    r = res.residuals('A', nsamples=100, components=True)
+    assert np.std(r['resid']) < 1.3 * 3e-4
+    assert r['planet'].min() < 0.99 and np.allclose(r['detrended'], r['y'] - r['model'] + r['planet'])
+    assert np.all(np.diff(r['t']) >= 0) and np.array_equal(np.sort(r['index']), np.arange(300))
+    noise = res.noise(save=False)
+    assert np.all((0.7 < noise['p2p_over_total']) & (noise['p2p_over_total'] < 1.3))
+    one = {k: v[7] for k, v in res.posteriors['posterior_samples'].items()}
+    m, comps = res.lc.evaluate('B', parameter_values=one, return_components=True)
+    assert set(comps) == {'p1', 'transit', 'ramp'} and m.shape == (250,)
+    pv = res.model.params(jnp.asarray([one[k] for k in res.results.names]))
+    assert np.max(np.abs(comps['ramp'] * res.model.dilute(pv, 'B', comps['transit']) - m)) < 1e-14
+    # load: same posteriors, same models
+    back = osiris.fit.load(str(tmp_path))
+    assert back.sampler == name
+    for k in res.results.names:
+        assert np.array_equal(back.posteriors['posterior_samples'][k], res.posteriors['posterior_samples'][k])
+    rb = back.residuals('A', nsamples=100, components=True)
+    assert np.allclose(rb['model'], r['model'], rtol=0, atol=1e-12) and np.array_equal(rb['index'], r['index'])
+    assert np.array_equal(back.lc.evaluate('B', return_err=True)[1], res.lc.evaluate('B', return_err=True)[1])
+    # the same fit again: loaded, not run (another seed changes nothing)
+    from osiris import samplers
+
+    def no_run(*a, **k):
+        raise AssertionError('the fit ran again')
+
+    with monkeypatch.context() as mp:
+        mp.setattr(samplers, 'run_sampler', no_run)
+        again = osiris.load(priors=pri, out_folder=str(tmp_path), **data).fit(sampler=sampler, **dict(SHORT, seed=5))
+        assert np.array_equal(again.results.samples, res.results.samples)
+        # and from the files in the folder
+        again = osiris.load(priors=pri, input_folder=str(tmp_path), out_folder=str(tmp_path)).fit(
+            sampler=sampler, **SHORT)
+        assert np.array_equal(again.results.samples, res.results.samples)
+        # a changed fit raises (priors, data or model options)
+        with pytest.raises(RuntimeError, match='different fit'):
+            osiris.load(priors=dict(pri, a_p1=('uniform', [5, 21])), out_folder=str(tmp_path), **data).fit(
+                sampler=sampler, **SHORT)
+        with pytest.raises(RuntimeError, match='different fit'):
+            ds.fit(sampler=sampler, ecclim=0.5, **SHORT)
+    # overwrite=True runs again
+    res3 = ds.fit(sampler=sampler, overwrite=True, **dict(SHORT, seed=5))
+    assert not np.array_equal(res3.results.samples, res.results.samples)
+
+
+def _check_recovery_nss(tmp_path, pri, data, truth):
+    res = osiris.load(priors=pri, out_folder=str(tmp_path), **data).fit(sampler='blackjax-nss', nlive=200,
+                                                                         progress=False)
+    _within(res.summary(), truth)
+    assert res.results.lnZ is not None and 'lnZ' in res.posteriors
+    back = osiris.fit.load(str(tmp_path))
+    assert back.posteriors['lnZ'] == res.posteriors['lnZ']
+    return res
+
+
+@pytest.mark.slow
+def test_fit_recovers_nested_sampling(tmp_path):
+    pri, data, truth = _two_instruments()
+    _check_recovery_nss(tmp_path, pri, data, truth)
+
+
+@pytest.mark.parametrize('sampler', ['blackjax-nuts', 'numpyro-nuts',
+                                     pytest.param('blackjax-nss', marks=pytest.mark.slow)])
+def test_rv_two_planets_recover(tmp_path, sampler):
+    pri, data, truth = _rv_two_planets()
+    ds = osiris.load(priors=pri, out_folder=str(tmp_path), **data)
+    if sampler == 'blackjax-nss':
+        res = _check_recovery_nss(tmp_path / 'n', pri, data, truth)
+    else:
+        res = ds.fit(sampler=sampler, **SHORT)
+        _within(res.summary(), truth)
+    assert res.lc is None and set(res.rv.instruments) == {'H', 'E'}
+    one = {k: v[3] for k, v in res.posteriors['posterior_samples'].items()}
+    m, c = res.rv.evaluate('H', parameter_values=one, return_components=True)
+    assert set(c) == {'p1', 'p2', 'keplerian', 'trend', 'mu'}
+    assert np.max(np.abs(m - (c['p1'] + c['p2'] + c['trend'] + c['mu']))) < 1e-12
+    tab = res.rv_noise(save=False)
+    assert np.all((0.3 < tab['chi2_total']) & (tab['chi2_total'] < 2.))
+
+
+def test_gp_fit_and_residuals(tmp_path):
+    """A short NUTS fit with a Matern GP: the residual model includes the GP prediction."""
+    rng = np.random.default_rng(4)
+    t, y, e = _batman_lc(n=300)
+    red = np.cumsum(rng.normal(0, 1e-4, t.size))
+    y = y * (1. + red - red.mean())
+    pri = dict(_sampler_priors(), GP_sigma_V1=('loguniform', [1e-6, 1e-2]),
+               GP_rho_V1=('loguniform', [float(np.median(np.diff(t))), 10. * float(np.ptp(t))]))
+    ds = _load(tmp_path, priors=pri, lc=(t, y, e), GP_regressors_lc={'V1': t})
+    res = ds.fit(sampler='blackjax-nuts', **SHORT)
+    r = res.residuals('V1', nsamples=100, components=True)
+    ev = res.evaluator.lc('V1', nsamples=100, components=True)
+    assert np.std(ev['gp']) > 2e-4                      # the GP took up the red noise
+    assert np.std(r['resid']) < 1.2 * 5e-4 / np.sqrt(2)
+    back = osiris.fit.load(str(tmp_path))
+    assert np.allclose(back.residuals('V1', nsamples=100)['model'], r['model'], atol=1e-12)
+    m, c = res.lc.evaluate('V1', return_components=True)
+    # juliet's lc.model: medians of the deterministic model and of the GP (their sum is close
+    # to, not equal to, the median of the full model)
+    assert 'gp' in c and np.allclose(res.lc.model['V1']['deterministic'] + res.lc.model['V1']['GP'], m, atol=1e-4)
+
+
+def test_joint_transit_and_radial_velocity_fit(tmp_path):
+    from test_models import _rv_data
+    pri = dict(_sampler_priors(), K_p1=('uniform', [0., 100.]), ecc_p1=('fixed', 0.2), omega_p1=('fixed', 60.),
+               mu_HARPS=('uniform', [-100., 100.]), sigma_w_HARPS=('loguniform', [0.01, 100.]))
+    t, y, e = _batman_lc(n=200)
+    rt, rv, re = _rv_data()
+    ds = _load(tmp_path, priors=pri, lc=(t, y, e), t_rv={'HARPS': rt}, y_rv={'HARPS': rv}, yerr_rv={'HARPS': re})
+    res = ds.fit(sampler='numpyro-nuts', **SHORT)
+    k = res.values('K_p1')
+    assert abs(np.median(k) - 30.) < 4 * np.std(k)
+    r = res.rv_residuals('HARPS')
+    assert np.std(r['resid']) < 5.
+    tab = res.rv_noise(save=False)
+    assert 0.5 < tab['chi2_total'][0] < 2.
+    assert res.record['model_options']['ta'] == pytest.approx(0.5 * (rt.min() + rt.max()))   # decision D6
+    back = osiris.fit.load(str(tmp_path))
+    assert np.allclose(back.rv_residuals('HARPS')['model'], r['model'])
+    assert back.model.ta == res.model.ta
+
+
+def test_fit_resumes_checkpoint(tmp_path, monkeypatch):
+    from test_models import CK, _Crash, _crash_after
+    from osiris.samplers.checkpoint import CHECKPOINT_FILE
+    ck = tmp_path / CHECKPOINT_FILE
+    lc = _batman_lc(n=150)
+    ref = _load(tmp_path / 'ref', lc=lc).fit(sampler='blackjax-nuts', **dict(CK, checkpoint_every=None))
+    ds = _load(tmp_path, lc=lc)
+    with monkeypatch.context() as mp:
+        _crash_after(mp, 3)
+        with pytest.raises(_Crash):
+            ds.fit(sampler='blackjax-nuts', **CK)
+    assert os.path.isfile(ck) and not os.path.isfile(tmp_path / 'posteriors.npz')
+    with pytest.raises(RuntimeError, match='other options'):
+        ds.fit(sampler='blackjax-nuts', **dict(CK, seed=3))
+    with pytest.raises(RuntimeError, match='unfinished blackjax-nuts'):
+        ds.fit(sampler='numpyro-nuts', **CK)
+    res = ds.fit(sampler='blackjax-nuts', **CK)
+    assert np.array_equal(res.results.samples, ref.results.samples) and not os.path.isfile(ck)
+    # overwrite=True discards an unfinished run
+    with monkeypatch.context() as mp:
+        _crash_after(mp, 1)
+        with pytest.raises(_Crash):
+            ds.fit(sampler='blackjax-nuts', overwrite=True, **CK)
+    assert os.path.isfile(ck)
+    ds.fit(sampler='blackjax-nuts', overwrite=True, **dict(CK, checkpoint_every=None))
+    assert not os.path.isfile(ck)
+
+
+def test_model_comparison(tmp_path):
+    res = _load(tmp_path).fit(sampler='blackjax-nuts', **SHORT)
+    out = res.model_comparison(nsamples=4000)
+    assert {'bic', 'aic', 'k', 'lnZ_is', 'is_pareto_k'} <= set(out)
+    assert np.isfinite(out['lnZ_is']) and os.path.isfile(tmp_path / 'model_comparison.json')
+
+
+@pytest.mark.slow
+@pytest.mark.reference
+def test_nested_sampling_evidence_against_dynesty(tmp_path):
+    """blackjax-nss: posterior and lnZ against juliet's dynesty on the same fit."""
+    juliet = pytest.importorskip('juliet')
+    pri = dict(_sampler_priors(), t0_p1=('fixed', T0), q1_V1=('fixed', 0.25), q2_V1=('fixed', 0.3))
+    t, y, e = _batman_lc(n=200)
+    nss = _load(tmp_path / 'nss', priors=pri, lc=(t, y, e))
+    res = nss.fit(sampler='blackjax_nss', n_live_points=400, progress=False)
+    assert res.sampler == 'blackjax-nss' and res.results.nested and res.results.lnZ is not None
+    tab = res.summary()
+    assert np.isclose(tab.meta['lnZ'], res.results.lnZ) and tab.meta['lnZerr'] > 0
+    d = res.diagnostics()
+    assert d.meta['converged'] and d.meta['ess'] > 400
+    jd = juliet.load(priors={k: {'distribution': v[0], 'hyperparameters': v[1]} for k, v in pri.items()},
+                     t_lc={'V1': t}, y_lc={'V1': y}, yerr_lc={'V1': e}, out_folder=str(tmp_path / 'dyn'),
+                     verbose=False)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        dyn = jd.fit(sampler='dynesty', n_live_points=400)
+    lz, lze = dyn.posteriors['lnZ'], dyn.posteriors['lnZerr']
+    assert abs(res.results.lnZ - lz) < 4 * np.hypot(res.results.lnZerr, lze) + 0.1, (res.results.lnZ, lz)
+    for k in ('p_p1', 'b_p1', 'a_p1'):
+        a, b = res.values(k), np.asarray(dyn.posteriors['posterior_samples'][k])
+        assert abs(np.median(a) - np.median(b)) < 0.3 * np.std(b), k
+        assert 0.8 < np.std(a) / np.std(b) < 1.25, k
+    back = osiris.fit.load(str(tmp_path / 'nss'))
+    assert np.isclose(back.summary(save=False).meta['lnZ'], res.results.lnZ)

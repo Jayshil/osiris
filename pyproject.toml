@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=77.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "osiris-exo"
+version = "0.1.0.dev0"
+description = "Light-curve and radial-velocity fits in JAX with a juliet-like front end"
+requires-python = ">=3.11"
+readme = "README.md"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+authors = [{ name = "Jayshil A. Patel" }]
+# versions tested in jstark: jax 0.12.1, jaxoplanet 0.2.0, blackjax 1.7.1, numpyro 0.22.0,
+# tinygp 0.3.1. GPUs: also pip install "jax[cuda12]" (the V100 needs CUDA 12).
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "astropy>=6.0",
+    "matplotlib",
+    "jax>=0.12",
+    "jaxoplanet>=0.2",
+    "blackjax>=1.7",
+    "numpyro>=0.22",
+    "tinygp>=0.3",
+]
+
+[project.optional-dependencies]
+plots = ["corner"]
+progress = ["blackjax[progress]"]
+# reference packages of the tests (juliet, batman, radvel, celerite, george, dynesty)
+test = [
+    "pytest",
+    "corner",
+    "juliet",
+    "batman-package",
+    "radvel",
+    "celerite",
+    "george",
+    "dynesty",
+    "setuptools",      # batman imports distutils, removed in Python 3.12
+]
+
+[project.urls]
+repository = "https://github.com/Jayshil/osiris"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-m 'not slow'"
+markers = [
+    "reference: compares with another package (juliet, batman, radvel, celerite, george, starry, dynesty); skipped when it is missing",
+    "slow: sampler runs and long comparisons (run with -m slow, or -m '' for everything)",
+]
