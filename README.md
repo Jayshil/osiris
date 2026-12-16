@@ -25,8 +25,9 @@ results.plots().full_model_lc()
 ```
 
 **Models:** transits (linear, quadratic, square-root, logarithmic,
-exponential, power-2 and non-linear limb darkening), eclipses, sinusoidal and
-Cowan & Agol phase curves, light-travel delay, supersampling, dilution, any
+exponential, power-2 and non-linear limb darkening), eclipses, sinusoidal,
+Cowan & Agol, Lambertian, kelp (reflection and thermal) and Hu et al. (2015)
+phase curves, light-travel delay, supersampling, dilution, any
 number of planets, eclipse maps (pixels or eigenmaps, positive maps),
 transit-timing variations, Keplerian radial velocities with trends, linear
 models, exponential ramps, GPs on light curves and RVs (celerite and george
@@ -76,8 +77,8 @@ against juliet, batman, radvel, celerite, george and dynesty.
 ## Tests
 
 ```bash
-pytest                 # quick tests (about 8 minutes)
-pytest -m slow         # sampler runs (about 15 minutes)
+pytest                 # quick tests (about 12 minutes)
+pytest -m slow         # sampler runs (about 20 minutes)
 pytest -m ''           # everything
 ```
 

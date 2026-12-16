@@ -1,0 +1,577 @@
+"""Physical phase-curve models of the planet's flux, in JAX.
+
+Every function returns the planet's flux relative to the star (before the
+occultation by the star, which :class:`~osiris.models.JaxModel` applies), as
+a function of the phase angle ``alpha``: 0 at the eclipse (full phase), +-pi
+at the transit, negative before the eclipse. Before the eclipse the observer
+sees the planet's eastern (evening) hemisphere, so a hot or dark region east of
+the substellar point shows up before the eclipse.
+
+* :func:`lambertian`: a Lambert sphere of geometric albedo ``A_g`` (Hu et al.
+  2015 Eq. 2; Deline et al. 2022, Sect. 4.4.3; juliet's ``aglambert``), with the
+  phase angle and the star-planet distance of the (eccentric, inclined) orbit.
+* :func:`homogeneous_reflection`, :func:`inhomogeneous_reflection`: reflection by a
+  homogeneous or a two-region sphere (Heng, Morris & Kitzmann 2021), as in kelp
+  (``kelp.jax.reflected_phase_curve`` and ``reflected_phase_curve_inhomogeneous``).
+* :func:`kelp_thermal_grid`: kelp's thermal phase curve (``thermal_phase_curve``:
+  the temperature map of Morris et al. 2022 integrated over the band).
+* :func:`hu_reflection_phase`, :func:`hu_thermal_grid`, :func:`hu_boundaries`: Hu
+  et al. (2015): a Lambert sphere with a darker longitude band, and the
+  Cowan & Agol (2011) rotating photosphere for the thermal emission.
+
+Differences from kelp (whose code these functions follow):
+
+* Everything is float64 and pure JAX (kelp's constants are float32, and its
+  inhomogeneous model sorts the phases with NumPy, so it cannot be traced).
+* The removable singularities of the reflection models at full phase and at the
+  transit (kelp returns NaN at ``alpha = 0`` and ``+-pi``) are evaluated by their
+  limits, with finite gradients.
+* The inhomogeneous model is normalised by its maximum over a fixed dense grid of
+  phases (kelp: over the phases of the data, which makes the model depend on which
+  phases were observed).
+* The thermal flux is integrated with Gauss-Legendre quadrature over the visible
+  hemisphere (kelp: a trapezoidal sum over a masked longitude grid, which jumps as
+  the phase moves across grid points), on a fixed grid of phases from which the
+  flux at the data is interpolated (cubic Hermite with spectral derivatives).
+* The band-integrated Planck function is interpolated from a table in
+  temperature, built once per filter (:func:`band_planck_table`).
+
+kelp: Copyright (c) 2020, Brett M. Morris, BSD 3-clause licence
+(https://github.com/bmorris3/kelp, ``kelp/jax/jax.py`` at commit 0b17e73),
+whose notice is kept in ``licenses/KELP_LICENSE.rst``.
+"""
+import functools
+
+import numpy as np
+
+import jax
+import jax.numpy as jnp
+
+__all__ = ['phase_angle', 'lambertian', 'lambert_phase_function', 'homogeneous_reflection',
+           'inhomogeneous_reflection', 'inhomogeneous_sobolev', 'g_from_ag', 'integral_phase',
+           'band_planck_table', 'band_planck', 'kelp_thermal_grid', 'periodic_interp',
+           'hu_reflection_phase', 'hu_phase_integral', 'hu_profile', 'hu_boundaries',
+           'hu_thermal_grid', 'PHASE_GRID', 'H_PLANCK', 'C_LIGHT', 'K_BOLTZMANN']
+
+H_PLANCK = 6.62607015e-34     # J s (exact, SI 2019)
+C_LIGHT = 299792458.0         # m / s
+K_BOLTZMANN = 1.380649e-23    # J / K
+
+# Gauss-Legendre nodes over the visible hemisphere: longitude (observer frame) and latitude
+NLON, NLAT = 32, 20
+_GL_LON, _WL_LON = np.polynomial.legendre.leggauss(NLON)
+_GL_LAT, _WL_LAT = np.polynomial.legendre.leggauss(NLAT)
+#: phases at which the thermal models are computed (then interpolated to the data)
+NGRID = 512
+PHASE_GRID = -np.pi + 2. * np.pi * np.arange(NGRID) / NGRID
+# grid of the normalisation of the inhomogeneous reflection model
+_NNORM = 1440
+_NORM_GRID = -np.pi + 2. * np.pi * (np.arange(_NNORM) + 0.5) / _NNORM
+# distance from the transit (rad) below which the inhomogeneous model is extrapolated
+_NEAR_TRANSIT = 1e-2
+
+
+def _safe_sqrt(x):
+    ok = x > 0
+    return jnp.where(ok, jnp.sqrt(jnp.where(ok, x, 1.)), 0.)
+
+
+def phase_angle(t, t0, per):
+    """Phase angle of a circular, edge-on orbit, as kelp and juliet compute it:
+    ``2 pi phase - pi`` with ``phase = ((t - t0) mod P) / P`` (``t0``: the time of
+    transit). 0 at the eclipse, negative before it."""
+    return 2. * jnp.pi * jnp.mod(t - t0, per) / per - jnp.pi
+
+
+# ----------------------------------------------------------------------
+# Lambert sphere
+# ----------------------------------------------------------------------
+def lambert_phase_function(s, c):
+    """``[sin a + (pi - a) cos a] / pi`` of the phase angle ``a`` given as ``sin a`` (>= 0)
+    and ``cos a``: smooth at full phase, where ``a = arccos(c)`` has an infinite slope."""
+    a = jnp.arctan2(s, c)
+    return (s + (jnp.pi - a) * c) / jnp.pi
+
+
+def lambertian(sin_wf, cos_wf, cosi, dist, a, p, ag):
+    """Lambertian reflection of juliet (``aglambert``; Deline et al. 2022):
+    ``A_g (Rp / r)^2 [sin a + (pi - a) cos a] / pi`` with ``cos a = -sin(w + f) sin i``
+    and ``r = a / dist`` (``dist = (1 + e cos f) / (1 - e^2)``); ``sin_wf``, ``cos_wf``:
+    sine and cosine of ``omega + f``; ``a`` in stellar radii, ``p = Rp/R*``."""
+    sini = _safe_sqrt(1. - cosi ** 2)
+    c = -sin_wf * sini
+    s = _safe_sqrt(cos_wf ** 2 + (sin_wf * cosi) ** 2)
+    return ag * (p * dist / a) ** 2 * lambert_phase_function(s, c)
+
+
+# ----------------------------------------------------------------------
+# Heng, Morris & Kitzmann (2021) reflection (kelp)
+# ----------------------------------------------------------------------
+def _sobolev_psi(abs_alpha):
+    """Heng et al. (2021) Eq. 11: ``(Psi_S, Psi_L, Psi_C)`` at ``|alpha|``, with their
+    limits at full phase (1, 1, 2/3) and at the transit (0, 0, 0).
+
+    kelp's ``Psi_0`` is ``log tan^2(|alpha| / 4)``, so with ``x = |alpha| / 2`` and
+    ``R = log tan(x / 2) / cos x``: ``Psi_S = 1 + sin^2 x R`` and
+    ``Psi_C = -1 + 5/3 cos^2 x - sin^4 x R``. Towards the transit (``x > pi/4``) ``R`` is
+    computed as ``-2 atanh(tan(e/2)) / sin e`` with ``e = (pi - |alpha|) / 2``, without the
+    cancellation of both forms (kelp's included) there."""
+    x = jnp.clip(0.5 * abs_alpha, 1e-8, 0.5 * jnp.pi)
+    e = jnp.maximum(0.5 * (jnp.pi - abs_alpha), 0.)
+    big = x >= 0.25 * jnp.pi
+    xs = jnp.where(big, 0.5, x)
+    r_small = jnp.log(jnp.tan(0.5 * xs)) / jnp.cos(xs)
+    tiny = e < 1e-6
+    es = jnp.where(big & ~tiny, e, 1.)
+    r_big = jnp.where(tiny, -(1. + e ** 2 / 3.), -2. * jnp.arctanh(jnp.tan(0.5 * es)) / jnp.sin(es))
+    R = jnp.where(big, r_big, r_small)
+    s = jnp.where(big, jnp.cos(e), jnp.sin(x))
+    c = jnp.where(big, jnp.sin(e), jnp.cos(x))
+    psi_s = 1. + s ** 2 * R
+    psi_c = -1. + 5. / 3. * c ** 2 - s ** 4 * R
+    psi_l = (jnp.sin(abs_alpha) + (jnp.pi - abs_alpha) * jnp.cos(abs_alpha)) / jnp.pi
+    return psi_s, psi_l, psi_c
+
+
+def _eps(omega):
+    gamma = jnp.sqrt(1. - omega)
+    return (1. - gamma) / (1. + gamma)
+
+
+def _rho(omega, P0, Pstar):
+    """Heng et al. (2021) Eq. 10 (kelp ``rho``)."""
+    eps = _eps(omega)
+    k = 0.25 * ((1. + eps) * (2. - eps)) ** 2
+    return (Pstar - 1. + k, P0 - 1. + k, 0.5 * eps * (2. - eps) * (1. + eps) ** 2,
+            eps ** 2 * (1. + eps) ** 2)
+
+
+def _henyey_greenstein(g, cos_alpha):
+    """``P_star`` (Eq. 34) and ``P_0`` (Eq. 36) of the Henyey-Greenstein function."""
+    return ((1. - g ** 2) / (1. + g ** 2 + 2. * g * cos_alpha) ** 1.5,
+            (1. - g) / (1. + g) ** 2)
+
+
+def homogeneous_reflection(alpha, omega, g):
+    """Reflection by a homogeneous sphere (kelp ``reflected_phase_curve``): returns
+    ``(Psi, A_g)``, the normalised phase function (1 at full phase) and the geometric
+    albedo of the single-scattering albedo ``omega`` and asymmetry factor ``g``. The
+    flux is ``A_g Psi (Rp/a)^2``."""
+    Pstar, P0 = _henyey_greenstein(g, jnp.cos(alpha))
+    RS, RS0, RL, RC = _rho(omega, P0, Pstar)
+    psi_s, psi_l, psi_c = _sobolev_psi(jnp.abs(alpha))
+    eps = _eps(omega)
+    ag = omega / 8. * (P0 - 1.) + eps / 2. + eps ** 2 / 6. + eps ** 3 / 24.
+    psi = (12. * RS * psi_s + 16. * RL * psi_l + 9. * RC * psi_c) / (12. * RS0 + 16. * RL + 6. * RC)
+    return psi, ag
+
+
+def g_from_ag(ag, w0, wp, x1, x2):
+    """Asymmetry factor ``g`` of the inhomogeneous model from the geometric albedo (kelp
+    ``_g_from_ag``) and whether it exists (``1 + 8 C_3 >= 0`` and ``|g| < 1``)."""
+    eps, epsp = _eps(w0), _eps(wp)
+    RL = eps / 2. * (1. + eps) ** 2 * (2. - eps)
+    RLp = epsp / 2. * (1. + epsp) ** 2 * (2. - epsp)
+    RC = eps ** 2 * (1. + eps) ** 2
+    RCp = epsp ** 2 * (1. + epsp) ** 2
+    C = -1. + 0.25 * (1. + eps) ** 2 * (2. - eps) ** 2
+    Cp = -1. + 0.25 * (1. + epsp) ** 2 * (2. - epsp) ** 2
+    C2 = 2. + jnp.sin(x1) - jnp.sin(x2)
+    C1 = (w0 * RL * jnp.pi / 12. + wp * RLp / 12. * (x1 - x2 + jnp.pi + 0.5 * (jnp.sin(2. * x1) - jnp.sin(2. * x2)))
+          + jnp.pi * w0 * RC / 32. + 3. * jnp.pi * wp * RCp / 64.
+          * (2. / 3. + 3. / 8. * (jnp.sin(x1) - jnp.sin(x2)) + 1. / 24. * (jnp.sin(3. * x1) - jnp.sin(3. * x2))))
+    C3 = ((16. * jnp.pi * ag - 32. * C1 - 2. * jnp.pi * w0 * C - jnp.pi * wp * C2 * Cp)
+          / (2. * jnp.pi * w0 + jnp.pi * wp * C2))
+    disc = 1. + 8. * C3
+    small = jnp.abs(C3) < 1e-8
+    C3s = jnp.where(small, 1., C3)
+    g = jnp.where(small, 1. - 4. * C3 + 16. * C3 ** 2,
+                  (_safe_sqrt(disc) - (2. * C3s + 1.)) / (2. * C3s))
+    return g, (disc >= 0.) & (jnp.abs(g) < 1.)
+
+
+def _I(alpha, phi):
+    """Heng et al. (2021) Eq. 39: antiderivatives ``(I_S, I_L, I_C)`` over the longitude
+    ``phi`` (kelp ``I``)."""
+    ca, ca2 = jnp.cos(alpha), jnp.cos(0.5 * alpha)
+    z = jnp.sin(0.5 * alpha - 0.5 * phi) / jnp.cos(0.5 * phi)
+    inside = jnp.abs(z) < 1.
+    I0 = jnp.where(inside, jnp.arctanh(jnp.where(inside, z, 0.)), 0.)
+    IS = -1. / (2. * ca2) * (jnp.sin(0.5 * alpha - phi) + (ca - 1.) * I0)
+    IL = (phi * ca - 0.5 * jnp.sin(alpha - 2. * phi)) / jnp.pi
+    IC = -1. / (24. * ca2) * (-3. * jnp.sin(0.5 * alpha - phi) + jnp.sin(1.5 * alpha - 3. * phi)
+                              + 6. * jnp.sin(1.5 * alpha - phi) - 6. * jnp.sin(0.5 * alpha + phi)
+                              + 24. * jnp.sin(0.5 * alpha) ** 4 * I0)
+    return IS, IL, IC
+
+
+def inhomogeneous_sobolev(alpha, w0, wp, x1, x2, g):
+    """Unnormalised reflected flux ``F_S + F_L + F_C`` of a sphere whose longitudes
+    ``[x1, x2]`` (radians, -pi/2 to pi/2) have the single-scattering albedo ``w0`` and the
+    rest ``w0 + wp`` (Heng et al. 2021 Eq. 37 and Table 1; kelp
+    ``reflected_phase_curve_inhomogeneous``).
+
+    Within ``_NEAR_TRANSIT`` of the transit the terms with ``1 / cos(alpha / 2)`` cancel
+    to round-off; there the flux, which vanishes as ``(pi - |alpha|)^2``, is extrapolated
+    from ``|alpha| = pi - _NEAR_TRANSIT`` with that power (error below 1e-8 of the peak)."""
+    d = jnp.pi - jnp.abs(alpha)
+    near = d < _NEAR_TRANSIT
+    scale = jnp.where(near, (jnp.maximum(d, 0.) / _NEAR_TRANSIT) ** 2, 1.)
+    alpha = jnp.where(near, jnp.sign(alpha) * (jnp.pi - _NEAR_TRANSIT), alpha)
+    return scale * _inhomogeneous_sobolev(alpha, w0, wp, x1, x2, g)
+
+
+def _inhomogeneous_sobolev(alpha, w0, wp, x1, x2, g):
+    abs_a = jnp.abs(alpha)
+    Pstar, P0 = _henyey_greenstein(g, jnp.cos(abs_a))
+    RS, _, RL, RC = _rho(w0, P0, Pstar)
+    RSp, _, RLp, RCp = _rho(wp, P0, Pstar)
+    psi_s, psi_l, psi_c = _sobolev_psi(abs_a)
+    h = 0.5 * jnp.pi
+    ca = -h <= alpha - h
+    cb = alpha + h < h          # kelp: <=, which counts alpha = 0 twice (kelp is NaN there)
+    conditions = [
+        ca & (alpha - h <= h) & (h <= alpha + x1) & (alpha + x1 <= alpha + x2),
+        ca & (alpha - h <= alpha + x1) & (alpha + x1 <= h) & (h <= alpha + x2),
+        ca & (alpha - h <= alpha + x1) & (alpha + x1 <= alpha + x2) & (alpha + x2 <= h),
+        cb & (alpha + x1 <= alpha + x2) & (alpha + x2 <= -h) & (-h <= alpha + h),
+        cb & (alpha + x1 <= -h) & (-h <= alpha + x2) & (alpha + x2 <= alpha + h),
+        cb & (-h <= alpha + x1) & (alpha + x1 <= alpha + x2) & (alpha + x2 <= alpha + h),
+    ]
+    angles = [
+        [alpha - h, h],
+        [alpha - h, alpha + x1],
+        [alpha - h, alpha + x1, alpha + x2, h],
+        [-h, alpha + h],
+        [alpha + x2, alpha + h],
+        [-h, alpha + x1, alpha + x2, alpha + h],
+    ]
+    ps = pl = pc = 0.
+    for cond, angs in zip(conditions, angles):
+        for i, phi in enumerate(angs):
+            sign = (-1.) ** (i + 1)
+            IS, IL, IC = _I(alpha, jnp.where(cond, phi, 0.))
+            ps = ps + jnp.where(cond, sign * IS, 0.)
+            pl = pl + jnp.where(cond, sign * IL, 0.)
+            pc = pc + jnp.where(cond, sign * IC, 0.)
+    FS = jnp.pi / 16. * (w0 * RS * psi_s + wp * RSp * ps)
+    FL = jnp.pi / 12. * (w0 * RL * psi_l + wp * RLp * pl)
+    FC = 3. * jnp.pi / 64. * (w0 * RC * psi_c + wp * RCp * pc)
+    return FS + FL + FC
+
+
+def _grid_max(F, grid):
+    """Maximum of samples ``F`` on a uniform periodic ``grid``, refined by a parabola
+    through the largest sample and its neighbours."""
+    n = F.shape[-1]
+    i = jnp.argmax(F)
+    y0, y1, y2 = F[(i - 1) % n], F[i], F[(i + 1) % n]
+    den = y0 - 2. * y1 + y2
+    ok = den < 0
+    return jnp.where(ok, y1 - 0.125 * (y0 - y2) ** 2 / jnp.where(ok, den, -1.), y1)
+
+
+def inhomogeneous_reflection(alpha, w0, wp, x1, x2, ag):
+    """Reflection by a two-region sphere (kelp ``reflected_phase_curve_inhomogeneous``):
+    returns ``(Psi, g, valid)``: the phase function normalised to its maximum over the
+    orbit (so the flux is ``A_g Psi (Rp/a)^2`` and ``A_g`` is the peak reflectivity), the
+    asymmetry factor that gives the geometric albedo ``ag``, and whether the parameters
+    are allowed (``g`` exists, ``x1 <= x2``, ``w0 + wp <= 1``)."""
+    g, ok = g_from_ag(ag, w0, wp, x1, x2)
+    g = jnp.where(ok, g, 0.)
+    F = inhomogeneous_sobolev(alpha, w0, wp, x1, x2, g)
+    Fg = inhomogeneous_sobolev(jnp.asarray(_NORM_GRID), w0, wp, x1, x2, g)
+    fmax = _grid_max(Fg, _NORM_GRID)
+    ok = ok & (x1 <= x2) & (w0 + wp <= 1.) & (fmax > 0.)
+    return F / jnp.where(fmax > 0., fmax, 1.), g, ok
+
+
+def integral_phase(psi_of_alpha, n=256):
+    """Integral phase function ``q = int_{-pi}^{pi} Psi(alpha) |sin alpha| d alpha`` (3/2 for
+    a Lambert sphere) by Gauss-Legendre quadrature on each half of the orbit;
+    ``psi_of_alpha``: a function of an array of phase angles."""
+    x, w = np.polynomial.legendre.leggauss(n)
+    a = 0.5 * np.pi * (x + 1.)
+    wa = 0.5 * np.pi * w * np.sin(a)
+    return jnp.sum(wa * psi_of_alpha(jnp.asarray(a))) + jnp.sum(wa * psi_of_alpha(jnp.asarray(-a)))
+
+
+# ----------------------------------------------------------------------
+# Band-integrated Planck function
+# ----------------------------------------------------------------------
+def _trapz_weights(x):
+    w = np.zeros_like(x)
+    d = np.diff(x)
+    w[:-1] += 0.5 * d
+    w[1:] += 0.5 * d
+    return w
+
+
+def band_planck_table(wavelength, transmission, tmin=1., tmax=1e5, n=4096):
+    """Table of ``ln int B_lambda(T) S(lambda) d lambda`` (the trapezoidal rule over the
+    filter's own wavelengths, as kelp integrates it) and its derivative in ``ln T``, on
+    ``n`` temperatures log-spaced from ``tmin`` to ``tmax`` (K). ``wavelength`` in metres,
+    increasing; ``transmission`` >= 0. Returns a tuple of NumPy arrays for
+    :func:`band_planck`."""
+    wl = np.asarray(wavelength, float)
+    tr = np.asarray(transmission, float)
+    eff = _trapz_weights(wl) * tr
+    keep = eff > 0
+    wl, eff = wl[keep], eff[keep]
+    u = np.linspace(np.log(tmin), np.log(tmax), n)
+    x = H_PLANCK * C_LIGHT / (wl[None, :] * K_BOLTZMANN * np.exp(u)[:, None])
+    # ln(expm1(x)), without overflow
+    lexp = np.where(x > 30., x + np.log1p(-np.exp(-np.minimum(x, 700.))), np.log(np.expm1(np.minimum(x, 30.))))
+    lnB = np.log(2. * H_PLANCK * C_LIGHT ** 2) - 5. * np.log(wl)[None, :] - lexp
+    terms = lnB + np.log(eff)[None, :]
+    top = terms.max(axis=1, keepdims=True)
+    wts = np.exp(terms - top)
+    lnI = top[:, 0] + np.log(wts.sum(axis=1))
+    dlnB = x / -np.expm1(-x)                      # d ln B / d ln T
+    dlnI = (wts * dlnB).sum(axis=1) / wts.sum(axis=1)
+    return (np.array([u[0], u[1] - u[0], tmin, tmax]), lnI, dlnI)
+
+
+def band_planck(table, T):
+    """Band-integrated Planck function of a table from :func:`band_planck_table` at the
+    temperatures ``T`` (K): cubic Hermite interpolation of ``ln I`` in ``ln T``; 0 below
+    the table (and for T <= 0), clamped above."""
+    (u0, du, tmin, tmax), lnI, dlnI = table
+    lnI, dlnI = jnp.asarray(lnI), jnp.asarray(dlnI)
+    n = lnI.shape[0]
+    Tc = jnp.clip(T, tmin, tmax)
+    s = (jnp.log(Tc) - u0) / du
+    k = jnp.clip(jnp.floor(s), 0, n - 2).astype(int)
+    t = s - k
+    y0, y1 = lnI[k], lnI[k + 1]
+    m0, m1 = dlnI[k] * du, dlnI[k + 1] * du
+    t2, t3 = t * t, t * t * t
+    val = ((2. * t3 - 3. * t2 + 1.) * y0 + (t3 - 2. * t2 + t) * m0
+           + (-2. * t3 + 3. * t2) * y1 + (t3 - t2) * m1)
+    return jnp.where(T >= tmin, jnp.exp(val), 0.)
+
+
+# ----------------------------------------------------------------------
+# Interpolation of a model on the phase grid
+# ----------------------------------------------------------------------
+def periodic_interp(Fg, alpha):
+    """Value at ``alpha`` of a periodic function sampled on :data:`PHASE_GRID`: cubic
+    Hermite interpolation with the derivatives of its Fourier series (fourth order)."""
+    n = Fg.shape[-1]
+    k = jnp.fft.rfftfreq(n, 1. / n)
+    dF = jnp.fft.irfft(1j * k * jnp.fft.rfft(Fg), n)
+    h = 2. * np.pi / n
+    s = (jnp.mod(alpha + np.pi, 2. * np.pi)) / h
+    i = jnp.clip(jnp.floor(s), 0, n - 1).astype(int)
+    t = s - i
+    j = (i + 1) % n
+    t2, t3 = t * t, t * t * t
+    return ((2. * t3 - 3. * t2 + 1.) * Fg[i] + (t3 - 2. * t2 + t) * h * dF[i]
+            + (-2. * t3 + 3. * t2) * Fg[j] + (t3 - t2) * h * dF[j])
+
+
+def _hemisphere_nodes():
+    """Gauss-Legendre nodes and weights: observer longitude ``u`` in (-pi/2, pi/2) with
+    weight ``cos u``, and latitude in (-pi/2, pi/2) with weight ``cos^2``."""
+    u = 0.5 * np.pi * _GL_LON
+    wu = 0.5 * np.pi * _WL_LON * np.cos(u)
+    lat = 0.5 * np.pi * _GL_LAT
+    wlat = 0.5 * np.pi * _WL_LAT * np.cos(lat) ** 2
+    return u, wu, lat, wlat
+
+
+# ----------------------------------------------------------------------
+# kelp thermal phase curve (Morris et al. 2022)
+# ----------------------------------------------------------------------
+def kelp_thermal_grid(hotspot_offset, omega_drag, alpha, c11, teff, a, p, fprime, table):
+    """kelp's thermal phase curve (``thermal_phase_curve`` with ``A_B = 0``, as juliet
+    calls it) on :data:`PHASE_GRID`: the flux of the planet relative to the star.
+
+    The temperature map is ``T = f T_s a^-1/2 (1 + h_11(theta, phi + pi/2 + offset))``
+    (``hotspot_offset`` in radians, ``a`` in stellar radii, ``f``: ``fprime``); its band
+    flux, weighted by the projected area, is integrated over the visible hemisphere. The
+    sub-observer longitude at phase angle ``xi`` is ``-xi``."""
+    u, wu, lat, wlat = _hemisphere_nodes()
+    mu = jnp.asarray(np.sin(lat))                 # cos(colatitude)
+    tmu = alpha * mu
+    pref = c11 / (omega_drag ** 2 * alpha ** 4 + 1.) * jnp.exp(-0.5 * tmu ** 2)
+    H1, H2 = 2. * tmu, 4. * tmu ** 2 - 2.
+    A = pref * mu * H1
+    B = pref * alpha * omega_drag * (tmu * H1 - H2)
+    phi = jnp.asarray(u)[None, :] - jnp.asarray(PHASE_GRID)[:, None] + 0.5 * jnp.pi + hotspot_offset
+    h = A * jnp.cos(phi)[..., None] + B * jnp.sin(phi)[..., None]
+    T = fprime * teff / jnp.sqrt(a) * (1. + h)
+    integral = jnp.einsum('gul,u,l->g', band_planck(table, T), jnp.asarray(wu), jnp.asarray(wlat))
+    return p ** 2 * integral / (jnp.pi * band_planck(table, teff))
+
+
+# ----------------------------------------------------------------------
+# Hu et al. (2015)
+# ----------------------------------------------------------------------
+def hu_reflection_phase(alpha, xi1, xi2):
+    """Phase function of the extra reflectivity of Hu et al. (2015) Eq. (A.1)-(A.8):
+    ``(2/pi) int cos(xi) cos(xi + alpha) d xi`` over the visible, lit local longitudes
+    ``xi`` outside the darker band ``[xi1, xi2]`` (radians). Equal to the Lambert phase
+    function when the band is empty."""
+    h = 0.5 * jnp.pi
+    lo_v, hi_v = -h - alpha, h - alpha
+    ca = jnp.cos(alpha)
+
+    def G(x):
+        return 0.25 * jnp.sin(2. * x + alpha) + 0.5 * x * ca
+
+    def seg(lo, hi):
+        lo = jnp.maximum(lo, lo_v)
+        hi = jnp.maximum(jnp.minimum(hi, hi_v), lo)
+        return G(hi) - G(lo)
+
+    return 2. / jnp.pi * (seg(-h, xi1) + seg(xi2, h))
+
+
+def hu_phase_integral(xi1, xi2, nodes=12):
+    """``q'(xi1, xi2) = int_{-pi}^{pi} Phi'(alpha) |sin alpha| d alpha`` (Hu et al. 2015
+    Eq. A.9; 3/2 for an empty band): Gauss-Legendre on each smooth piece."""
+    h = 0.5 * jnp.pi
+    # kinks: where a band edge meets a visibility limit, and of |sin alpha|
+    br = jnp.clip(jnp.stack([-h - xi1, -h - xi2, h - xi1, h - xi2]), -jnp.pi, jnp.pi)
+    br = jnp.concatenate([br, jnp.array([-jnp.pi, 0., jnp.pi])])
+    br = jnp.sort(br)
+    x, w = np.polynomial.legendre.leggauss(nodes)
+    lo, hi = br[:-1, None], br[1:, None]
+    a = lo + (hi - lo) * 0.5 * (jnp.asarray(x) + 1.)
+    wa = (hi - lo) * 0.5 * jnp.asarray(w)
+    return jnp.sum(wa * hu_reflection_phase(a, xi1, xi2) * jnp.abs(jnp.sin(a)))
+
+
+# Cowan & Agol (2011) rotating photosphere: dP/dxi = (max(cos xi, 0) - P^4) / eps
+_HU_LOGEPS = np.linspace(-3., 4., 281)            # log10 |eps| of the table
+_HU_NXI = 1024                                     # longitudes of the table, from -pi
+_HU_SUB = 32                                       # integration steps per longitude
+
+
+@functools.lru_cache(maxsize=1)
+def _hu_table():
+    """Periodic solutions ``P(xi)`` for the |eps| of the table, shape ``(neps, nxi)``,
+    computed once (implicit trapezoidal rule, 32768 steps per orbit, and Newton's
+    method on the periodicity; about a second), also when first needed inside a trace."""
+    with jax.ensure_compile_time_eval():
+        return _solve_hu_table()
+
+
+def _solve_hu_table():
+    eps = 10. ** _HU_LOGEPS
+    h = 2. * np.pi / (_HU_NXI * _HU_SUB)
+    kap = h / (2. * eps)
+
+    def step(carry, xi):
+        P, S = carry
+        g0 = jnp.maximum(jnp.cos(xi), 0.)
+        g1 = jnp.maximum(jnp.cos(xi + h), 0.)
+        rhs = P + kap * (g0 - P ** 4 + g1)
+        y = P
+        for _ in range(4):
+            y = y - (y + kap * y ** 4 - rhs) / (1. + 4. * kap * y ** 3)
+        S = S * (1. - 4. * kap * P ** 3) / (1. + 4. * kap * y ** 3)
+        return (y, S), None
+
+    def block(carry, xi0):
+        xs = xi0 + h * jnp.arange(_HU_SUB)
+        out, _ = jax.lax.scan(step, carry, xs)
+        return out, carry[0]
+
+    @jax.jit
+    def orbit(P0):
+        xi0 = -np.pi + h * _HU_SUB * jnp.arange(_HU_NXI)
+        (P, S), rec = jax.lax.scan(block, (P0, jnp.ones_like(P0)), xi0)
+        return P, S, rec
+
+    P0 = jnp.full(eps.shape, np.pi ** -0.25) * jnp.minimum(1., eps ** (1. / 3.))
+    for _ in range(30):
+        P1, S, rec = orbit(P0)
+        new = jnp.clip(P0 - (P1 - P0) / (S - 1.), 1e-6, 2.)
+        done = float(jnp.max(jnp.abs(new - P0))) < 1e-14
+        P0 = new
+        if done:
+            break
+    _, _, rec = orbit(P0)
+    return np.asarray(rec).T
+
+
+def hu_profile(eps):
+    """Thermal phase function ``P(xi)`` of the Cowan & Agol (2011) rotating photosphere
+    (Hu et al. 2015 Eq. 6) on the longitudes ``-pi + 2 pi j / 1024``, for the heat
+    redistribution efficiency ``eps`` (any sign: ``eps < 0`` is the mirror image). Cubic
+    interpolation in ``log10 |eps|`` of a table from 1e-3 to 1e4; below, linear in
+    ``|eps|`` towards local equilibrium ``max(cos xi, 0)^1/4``; above, linear in ``1/|eps|``
+    towards the uniform ``pi^-1/4``."""
+    tab = jnp.asarray(_hu_table())
+    ne = tab.shape[0]
+    e = jnp.abs(eps)
+    le = jnp.log10(jnp.clip(e, 1e-3, 1e4))
+    s = (le - _HU_LOGEPS[0]) / (_HU_LOGEPS[1] - _HU_LOGEPS[0])
+    k = jnp.clip(jnp.floor(s), 0, ne - 2).astype(int)
+    t = s - k
+    rows = [tab[jnp.clip(k + d, 0, ne - 1)] for d in (-1, 0, 1, 2)]
+    # Catmull-Rom (one-sided at the ends of the table)
+    m1 = jnp.where(k > 0, 0.5 * (rows[2] - rows[0]), rows[2] - rows[1])
+    m2 = jnp.where(k < ne - 2, 0.5 * (rows[3] - rows[1]), rows[2] - rows[1])
+    t2, t3 = t * t, t * t * t
+    P = ((2. * t3 - 3. * t2 + 1.) * rows[1] + (t3 - 2. * t2 + t) * m1
+         + (-2. * t3 + 3. * t2) * rows[2] + (t3 - t2) * m2)
+    xi = -np.pi + 2. * np.pi * np.arange(_HU_NXI) / _HU_NXI
+    peq = jnp.asarray(np.maximum(np.cos(xi), 0.) ** 0.25)
+    P = jnp.where(e < 1e-3, peq + (e / 1e-3) * (tab[0] - peq), P)
+    P = jnp.where(e > 1e4, np.pi ** -0.25 + (1e4 / jnp.where(e > 1e4, e, 1e4)) * (tab[-1] - np.pi ** -0.25), P)
+    # eps < 0: P(xi) -> P(-xi), i.e. index j -> (-j) mod n
+    return jnp.where(eps < 0, jnp.roll(P[::-1], 1), P)
+
+
+def _profile_at(P, xi):
+    """Periodic Catmull-Rom interpolation of a profile on the longitudes of
+    :func:`hu_profile` at ``xi``."""
+    n = P.shape[-1]
+    h = 2. * np.pi / n
+    s = jnp.mod(xi + np.pi, 2. * np.pi) / h
+    i = jnp.clip(jnp.floor(s), 0, n - 1).astype(int)
+    t = s - i
+    p0, p1, p2, p3 = (P[(i + d) % n] for d in (-1, 0, 1, 2))
+    t2, t3 = t * t, t * t * t
+    return 0.5 * (2. * p1 + (p2 - p0) * t + (2. * p0 - 5. * p1 + 4. * p2 - p3) * t2
+                  + (3. * p1 - p0 - 3. * p2 + p3) * t3)
+
+
+def hu_boundaries(P, T0, tcond):
+    """Longitudes ``(xi1, xi2)`` (radians) of the dayside band where ``T0 P(xi) > tcond``
+    (Hu et al. 2015 Sect. 3.3: no clouds, or molten surface): the crossings of the
+    profile on its grid, linearly interpolated. ``xi1 = xi2`` (no band) where the whole
+    dayside is colder; ``(-pi/2, pi/2)`` where it is all hotter."""
+    n = P.shape[-1]
+    i0, i1 = n // 4, 3 * n // 4                  # -pi/2 and pi/2
+    h = 2. * np.pi / n
+    xi = -0.5 * np.pi + h * np.arange(i1 - i0 + 1)
+    v = T0 * P[i0:i1 + 1] - tcond
+    hot = v > 0
+    dv = v[1:] - v[:-1]
+    frac = -v[:-1] / jnp.where(dv != 0, dv, 1.)
+    xc = jnp.asarray(xi[:-1]) + h * frac
+    up = (~hot[:-1]) & hot[1:]
+    down = hot[:-1] & (~hot[1:])
+    x_up = jnp.sum(jnp.where(up, xc, 0.))
+    x_down = jnp.sum(jnp.where(down, xc, 0.))
+    xi1 = jnp.where(hot[0], -0.5 * np.pi, jnp.where(jnp.any(up), x_up, 0.))
+    xi2 = jnp.where(hot[-1], 0.5 * np.pi, jnp.where(jnp.any(down), x_down, xi1))
+    none = ~jnp.any(hot)
+    return jnp.where(none, 0., xi1), jnp.where(none, 0., xi2)
+
+
+def hu_thermal_grid(P, abond, fgreen, teff, a, p, table):
+    """Thermal flux of Hu et al. (2015) Eqs. (4), (5), (7) on :data:`PHASE_GRID`:
+    ``T = f T_s a^-1/2 (1 - A_B)^1/4 cos^1/4(lat) P(xi)`` with ``xi = phi - alpha`` (``P``:
+    the profile of :func:`hu_profile`), integrated over the visible hemisphere."""
+    u, wu, lat, wlat = _hemisphere_nodes()
+    xi = jnp.asarray(u)[None, :] - jnp.asarray(PHASE_GRID)[:, None]
+    Pxi = _profile_at(P, xi)
+    T0 = fgreen * teff / jnp.sqrt(a) * (1. - abond) ** 0.25
+    T = T0 * Pxi[..., None] * jnp.asarray(np.cos(lat) ** 0.25)
+    integral = jnp.einsum('gul,u,l->g', band_planck(table, T), jnp.asarray(wu), jnp.asarray(wlat))
+    return p ** 2 * integral / (jnp.pi * band_planck(table, teff))

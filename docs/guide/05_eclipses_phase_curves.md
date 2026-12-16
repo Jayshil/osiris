@@ -14,10 +14,87 @@ As in juliet, the priors decide, per instrument:
 | both | transit and eclipse: `transit x (1 + fp x visible fraction - fp)` (flat outside the eclipse) |
 | both, and `phaseoffset_` | ... with juliet's sinusoidal phase curve |
 | both, and `C1_`, `D1_` (and `C2_`, `D2_`) | ... with a Cowan & Agol (2008) phase curve; missing `C2`, `D2` count as 0 |
+| limb darkening and the priors of a physical model (below) | transit, eclipse and that phase curve (no `fp_` needed) |
 
 `dataset.models` shows what each instrument got. Eclipse and phase-curve
 priors are per planet and instrument: `fp_p1` for all instruments,
 `fp_p1_MIRI` for one; `C1_p1_MIRI`, `phaseoffset_p1_MIRI` likewise.
+
+## Physical phase curves
+
+Script: [`examples/09_physical_phase_curves.py`](../../examples/09_physical_phase_curves.py).
+
+Reflection and thermal-emission models, switched on by their priors as in
+juliet. Each one gives the planet's flux relative to the star; the
+light curve is `transit x (1 + F_planet x visible fraction)`, with
+`F_planet` the sum of all the instrument's phase curves (they add, e.g. a
+kelp thermal curve and a Lambertian reflection). They need limb-darkening
+priors (a transit) and, unless a sinusoidal or Cowan & Agol term is also
+there, no `fp_` prior: the eclipse depth is the model's flux at the eclipse.
+
+| model | priors (`_p1` or `_p1_<instrument>`) | what |
+| --- | --- | --- |
+| Lambertian (Deline et al. 2022, as juliet) | `aglambert` | geometric albedo `A_g` of a Lambert sphere: `A_g (Rp/r)^2 [sin z + (pi - z) cos z] / pi`, with the orbit's true anomaly, inclination and distance (eccentric orbits too) |
+| kelp homogeneous reflection (Heng, Morris & Kitzmann 2021) | `singlescat`, `g` | single-scattering albedo `omega` in [0, 1) and Henyey-Greenstein asymmetry `g` in (-1, 1) of a uniform atmosphere |
+| kelp inhomogeneous reflection | `agkelp`, `w0`, `wp`, `x1`, `x2` (or `x1prime`, `x2prime` = sin x) | geometric albedo; single-scattering albedos `w0` and `w0 + wp` outside and inside the band of longitudes `x1 <= x2` (degrees, 0 = substellar; kelp's sign, see below) |
+| kelp thermal (Morris et al. 2022) | `cml11`, `hotspotoff`, `wdrag`, `alpha`, `fprime`, and `teff` | the temperature map `T = f' T_eff a^-1/2 (1 + h_11)` from Hermite functions: amplitude `C_11`, hot-spot offset (degrees; kelp's sign, see below), drag frequency, `alpha`, greenhouse factor `f'` |
+| Hu et al. (2015) | `abond`, `epsilon`, `fgreen`, and `teff`; optional `tcond`, `kappa` | thermal emission of the rotating photosphere of Cowan & Agol (2011) (Bond albedo, radiative/advective time ratio `epsilon`, positive = eastward winds, greenhouse factor) and Lambertian reflection with reflectivity `r0 = A_B`; with `tcond` (condensation temperature, K) and `kappa = r1/r0`, the dayside colder than `tcond` reflects `r0 + r1` (clouds), the rest `r0`, with `A_B` kept as given |
+| Hu et al. reflection alone | `refl0`, `refl1`, `xi1`, `xi2` | reflectivities `r0` everywhere and `r0 + r1` outside the band `xi1 <= xi2` (degrees, positive = east) |
+
+Hu et al.'s model is complete on its own: it already has the reflected light
+(the cloud band from `tcond` and `kappa`, whose edges and reflectivities it
+derives) and the thermal emission. Do not add `refl0`, `refl1`, `xi1`,
+`xi2` to it, nor another physical model for the same planet and instrument:
+`load` refuses that, since the reflection or the emission would be counted
+twice. The other models can be added together (e.g. a Lambertian reflection
+and kelp's thermal emission).
+
+`teff` (the star's effective temperature, K) is one prior for all planets.
+The thermal models need the instrument's bandpass, as wavelengths in metres
+and their transmission:
+
+```python
+dataset = osiris.load(priors=priors, t_lc=t, y_lc=f, yerr_lc=e,
+                      filters={'CHEOPS': (wavelength_m, transmission)})
+```
+
+Conventions:
+
+- the phase angle of the kelp and Hu et al. models is the circular one,
+  `2 pi (t - t0e) / P - pi`, with `t0e` the time of transit for the eclipse
+  time (as juliet: these models assume a circular orbit seen edge-on; an
+  eccentric orbit gets a warning). The Lambertian uses the true orbit.
+- signs: the summary's `pcoffset` is positive for a maximum before the eclipse
+  (the eastern hemisphere faces the observer then). Hu et al.'s `epsilon > 0`
+  (eastward winds) and `xi1`, `xi2 > 0` are east. kelp's `hotspotoff` and
+  `x1`, `x2`, with kelp's functions called as juliet calls them, have the
+  opposite sign: `hotspotoff_p1 = 20` puts the maximum about 20 degrees
+  *after* the eclipse (`pcoffset` about -20), and a bright band at
+  `x1, x2 > 0` brightens the phase curve after the eclipse.
+- parameters outside a model's range (`x1 > x2`, `w0 + wp > 1`, an `A_g` no
+  `g` can give, `r0 + r1 > 1`) have zero likelihood.
+- the summary gives, per planet and instrument, the dayside and nightside
+  fluxes, the maximum, minimum and amplitude (ppm) and the longitudes of
+  maximum and minimum (degrees) of the total phase curve, and each model's
+  albedos: `lambert_Ab_p1_CH` (`3/2 A_g`), `kelp_Ag_...`, `kelp_q_...`,
+  `kelp_Ab_...` (geometric albedo, phase integral, spherical albedo),
+  `kelpinh_g_...`, `kelpinh_q_...`, `kelpinh_Ab_...`, `hu_Ag_...` (with
+  `tcond` also `hu_r0_...`, `hu_r1_...`, `hu_xi1_..._deg`, `hu_xi2_..._deg`),
+  `hurefl_Ag_...`, `hurefl_Ab_...`. `results.phase_curve_samples('p1', 'CH')`
+  gives the phase curves of posterior draws over the orbit.
+
+Differences from juliet and kelp (the models agree with juliet's Lambertian
+and kelp homogeneous reflection to 1e-8 of the flux in the tests):
+
+- kelp's inhomogeneous model is normalised by its maximum over the whole orbit
+  (kelp: over the observed phases, so the model depended on the sampling).
+- the thermal integral is Gauss-Legendre over the visible hemisphere, exact to
+  1e-7; juliet's default 75 x 5 kelp grid is off by about 1e-3 of the peak.
+- kelp counts the band twice at exactly full phase (a jump); osiris does not.
+  Near the transit osiris avoids kelp's cancellation (1e-9 of the peak).
+- the Hu et al. reflection boundaries come from `T0 P(xi)`, without the
+  greenhouse factor (the clouds condense where the atmosphere is at its
+  radiative-equilibrium temperature).
 
 ## The eclipse time
 

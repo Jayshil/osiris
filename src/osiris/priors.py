@@ -34,7 +34,7 @@ import numpy as np
 __all__ = ['check_name', 'normalise_priors', 'model_report', 'covers', 'priors_to_text', 'gp_variables',
            'check_phase_curves', 'check_groups', 'expand_group_priors', 'expand_group_options',
            'stray_priors', 'lognormal_log_parameters', 'lognormal_mean_sd', 'DEFAULT_NUISANCE',
-           'MissingPriorError', 'prior_centre']
+           'MissingPriorError', 'prior_centre', 'PHASE_CURVE_MODELS', 'THERMAL_MODELS']
 
 # Words that occur as parts of juliet parameter names. juliet splits names on
 # '_' and matches instruments against the parts, so a dataset may not be
@@ -42,7 +42,10 @@ __all__ = ['check_name', 'normalise_priors', 'model_report', 'covers', 'priors_t
 _RESERVED = {'p', 'P', 't0', 'a', 'b', 'rho', 'inc', 'ecc', 'e', 'omega', 'w', 'sigma',
              'q1', 'q2', 'q3', 'q4', 'u1', 'u2', 'c1', 'c2', 'c3', 'c4', 'fp', 'C1', 'C2',
              'D1', 'D2', 'L', 'mflux', 'mdilution', 'GP', 'lc', 'rv', 'phaseoffset', 'dt', 'T',
-             'secosomega', 'sesinomega', 'esinomega', 'ecosomega', 'r1', 'r2', 'K', 'mu'}
+             'secosomega', 'sesinomega', 'esinomega', 'ecosomega', 'r1', 'r2', 'K', 'mu',
+             'aglambert', 'singlescat', 'g', 'agkelp', 'w0', 'wp', 'x1', 'x2', 'x1prime', 'x2prime',
+             'cml11', 'hotspotoff', 'wdrag', 'alpha', 'fprime', 'abond', 'epsilon', 'fgreen', 'tcond',
+             'kappa', 'refl0', 'refl1', 'xi1', 'xi2', 'teff'}
 
 
 def check_name(name):
@@ -83,6 +86,24 @@ def gp_variables(priors, ds):
         if parts[0] == 'GP' and len(parts) > 2 and ds in parts[2:]:
             out.add(parts[1])
     return out
+
+#: Physical phase-curve models (:mod:`osiris.models.phasecurves`): kind -> (the parameter
+#: whose prior switches it on, its parameters, description). Parameters are named
+#: ``<parameter>_p<n>`` (every instrument) or ``<parameter>_p<n>_<instruments>``, all with
+#: the suffix of the first one. kelp's inhomogeneous model may take ``x1prime``/``x2prime``
+#: (the sines of ``x1``/``x2``) instead; Hu et al.'s full model takes ``tcond`` and ``kappa``
+#: for clouds (or a molten surface) that follow the temperature map. The thermal models need
+#: a ``teff`` prior (stellar effective temperature, K) and the filter of each instrument.
+PHASE_CURVE_MODELS = {
+    'lambert': ('aglambert', ('aglambert',), 'Lambertian phase curve'),
+    'kelp_reflection': ('singlescat', ('singlescat', 'g'), 'kelp homogeneous reflection'),
+    'kelp_inhomogeneous': ('agkelp', ('agkelp', 'w0', 'wp', 'x1', 'x2'), 'kelp inhomogeneous reflection'),
+    'kelp_thermal': ('cml11', ('cml11', 'hotspotoff', 'wdrag', 'alpha', 'fprime'), 'kelp thermal phase curve'),
+    'hu': ('abond', ('abond', 'epsilon', 'fgreen'), 'Hu et al. (2015) phase curve'),
+    'hu_reflection': ('refl0', ('refl0', 'refl1', 'xi1', 'xi2'), 'Hu et al. (2015) reflection'),
+}
+THERMAL_MODELS = ('kelp_thermal', 'hu')
+_PC_KEYS = tuple(v[0] for v in PHASE_CURVE_MODELS.values())
 
 DEFAULT_NUISANCE = {
     'mdilution': ('fixed', 1.0),
@@ -384,8 +405,9 @@ def model_report(priors, names):
         ld = any(covers(priors, c, ds) for c in ('q1', 'u1', 'c1'))
         rp = _global_or_covers(priors, 'p', ds)
         emap = _global_or_covers(priors, 'pix0', ds) or _global_or_covers(priors, 'fmap', ds)
-        fp = _global_or_covers(priors, 'fp', ds) or emap
-        pc = any(_global_or_covers(priors, c, ds) for c in ('phaseoffset', 'C1', 'D1')) or emap
+        physical = any(_global_or_covers(priors, c, ds) for c in _PC_KEYS)
+        fp = _global_or_covers(priors, 'fp', ds) or emap or physical
+        pc = any(_global_or_covers(priors, c, ds) for c in ('phaseoffset', 'C1', 'D1')) or emap or physical
         rep[ds] = dict(transit=ld, eclipse=fp, phasecurve=pc, ld=ld, map=emap)
         if rp and not ld:
             warnings.warn(f'Dataset {ds}: an Rp/R* prior applies but no limb-darkening prior names '
@@ -406,16 +428,19 @@ def _applies(key, prefix, ds):
 def check_phase_curves(priors, names, report=None):
     """Raise if the phase-curve priors would be ignored or are incomplete.
 
-    * A phase curve (``C1``/``D1`` or ``phaseoffset``) on a dataset without
-      limb-darkening priors: phase curves are evaluated only together
-      with a transit (as in juliet), so a plain eclipse would be fitted.
-    * A phase curve needs an eclipse depth ``fp``; for Cowan & Agol the
-      ``C1``, ``D1``, ``C2``, ``D2`` names must carry the same instrument
-      suffix as that ``fp`` prior (they are looked up that way, as in juliet).
+    * A phase curve (``C1``/``D1``, ``phaseoffset`` or a physical model of
+      :data:`PHASE_CURVE_MODELS`) on a dataset without limb-darkening priors:
+      phase curves are evaluated only together with a transit (as in juliet),
+      so a plain eclipse would be fitted.
+    * A sinusoidal or Cowan & Agol phase curve needs an eclipse depth ``fp``;
+      for Cowan & Agol the ``C1``, ``D1``, ``C2``, ``D2`` names must carry the
+      same instrument suffix as that ``fp`` prior (they are looked up that
+      way, as in juliet). The physical models need no ``fp``: their flux at the
+      eclipse is the eclipse depth.
     """
     report = report or {}
     for ds in names:
-        pcs = [k for k in priors if any(_applies(k, c, ds) for c in ('C1', 'D1', 'phaseoffset'))]
+        pcs = [k for k in priors if any(_applies(k, c, ds) for c in ('C1', 'D1', 'phaseoffset') + _PC_KEYS)]
         if not pcs:
             continue
         ld = report.get(ds, {}).get('ld')
@@ -426,6 +451,10 @@ def check_phase_curves(priors, names, report=None):
                              f'names {ds}. Phase curves are computed only with a transit model '
                              f'(as in juliet), so a plain eclipse would be fitted; add q1/q2 for {ds} (fixed '
                              'values are fine if the transit is not covered).')
+        fp_pcs = [k for k in pcs if k.split('_')[0] in ('C1', 'D1', 'phaseoffset')]
+        if not fp_pcs:
+            continue
+        pcs = fp_pcs
         fps = [k for k in priors if _applies(k, 'fp', ds)]
         if not fps:
             raise ValueError(f'Dataset {ds}: phase-curve priors {pcs} need an eclipse depth '

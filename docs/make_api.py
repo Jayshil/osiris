@@ -10,6 +10,8 @@ import osiris
 from osiris import batch
 from osiris.evaluate import LCModel, RVModel
 from osiris.maps import MapPosterior
+from osiris.models import phasecurves as pcm
+from osiris.utils import curve_quantities
 from osiris.plots import Plots
 
 # (heading, object, members: None = all public methods defined on the class)
@@ -22,11 +24,17 @@ SECTIONS = [
     ('Many fits', [(osiris.fit_many, None), (batch.structure, None), (batch.run_batch, None),
                    (batch.default_batch, None)]),
     ('Plots', [(Plots, None)]),
+    ('Phase curves', [(f, None) for f in (pcm.phase_angle, pcm.lambertian, pcm.homogeneous_reflection,
+                                          pcm.inhomogeneous_reflection, pcm.kelp_thermal_grid,
+                                          pcm.band_planck_table, pcm.hu_profile, pcm.hu_reflection_phase,
+                                          pcm.hu_phase_integral, pcm.hu_boundaries, pcm.hu_thermal_grid,
+                                          pcm.periodic_interp, curve_quantities)]),
     ('Eclipse maps', [(osiris.EclipseMap, []), (osiris.EigenMap, []),
                       (MapPosterior, None), (osiris.scale_map_priors, None),
                       (osiris.lognormal_prior, None)]),
     ('Lower level', [(osiris.JaxModel, ['log_likelihood', 'log_density', 'params', 'components',
-                                        'rv_components', 'planet_model', 'geometry', 'derived_samples']),
+                                        'rv_components', 'planet_model', 'planet_phase_curve',
+                                        'phase_curve_parameters', 'geometry', 'derived_samples']),
                      (osiris.PriorSet, []),
                      (osiris.run_sampler, None),
                      (osiris.JaxResults, ['posteriors', 'flat', 'diagnostics', 'report', 'save', 'load'])]),

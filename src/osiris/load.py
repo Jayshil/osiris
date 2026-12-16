@@ -137,6 +137,11 @@ class load:
         A term added to the log-likelihood: ``f(parameters)`` returning a scalar,
         written with ``jax.numpy`` (``parameters``: the dict of all parameter values),
         or juliet's ``{'loglikelihood': f}``. :meth:`osiris.fit.load` needs it again.
+    filters : dict
+        ``{instrument: (wavelength, transmission)}``, wavelengths in metres (as kelp
+        and juliet): the filter of every light curve with a thermal phase curve (kelp's
+        ``cml11`` or Hu et al.'s ``abond`` priors); its band-integrated Planck function
+        gives the planet's and the star's flux. Groups work.
     """
 
     def __init__(self, priors=None, input_folder=None, t_lc=None, y_lc=None, yerr_lc=None,
@@ -146,7 +151,7 @@ class load:
                  LMlceparamfile=None, LMrveparamfile=None, ld_laws='quadratic', priorfile=None,
                  lc_instrument_supersamp=None, lc_n_supersamp=None, lc_exptime_supersamp=None,
                  verbose=False, non_linear_functions=None, groups=None, planet_map=None,
-                 standardise_lm=False, extra_loglikelihood=None, **kwargs):
+                 standardise_lm=False, extra_loglikelihood=None, filters=None, **kwargs):
         for k in kwargs:
             if k in _JULIET_ONLY:
                 raise TypeError(f'load(): {k} is a juliet option that osiris does not take '
@@ -231,6 +236,7 @@ class load:
                                                    lc_exptime_supersamp)
         self.ld_laws = self._check_ld_laws(ld_laws)
         self.standardise_lm = bool(standardise_lm)
+        self.filters = self._check_filters(per_lc(filters, 'filters'))
 
         # ---- data ---------------------------------------------------------------
         self.data, self.index_lc, self.lm_stats = {}, {}, {}
@@ -290,6 +296,33 @@ class load:
             reg = spec.get('regressor')
             out[n] = dict(function=spec['function'], multiplicative=bool(spec.get('multiplicative', False)),
                           regressor=None if reg is None else np.asarray(reg, float))
+        return out
+
+    @staticmethod
+    def _check_filters(filters):
+        """``{instrument: (wavelength in metres, transmission)}`` as increasing float arrays."""
+        out = {}
+        for n, v in (filters or {}).items():
+            try:
+                w, r = v
+            except (TypeError, ValueError):
+                raise ValueError(f'filters[{n!r}]: give (wavelength, transmission).') from None
+            w, r = np.asarray(w, float).ravel(), np.asarray(r, float).ravel()
+            if w.size != r.size or w.size < 2:
+                raise ValueError(f'filters[{n!r}]: wavelength and transmission need the same length '
+                                 '(at least 2).')
+            if not (np.all(np.isfinite(w)) and np.all(np.isfinite(r))):
+                raise ValueError(f'filters[{n!r}]: non-finite values.')
+            if np.any(r < 0) or not np.any(r > 0):
+                raise ValueError(f'filters[{n!r}]: the transmission must be >= 0 and not all 0.')
+            if np.any(w <= 1e-8) or np.any(w >= 1e-3):
+                raise ValueError(f'filters[{n!r}]: wavelengths from {w.min():.3g} to {w.max():.3g}; give '
+                                 'them in metres (e.g. 0.6e-6 for 0.6 micron), as kelp and juliet do.')
+            order = np.argsort(w)
+            w, r = w[order], r[order]
+            if np.any(np.diff(w) <= 0):
+                raise ValueError(f'filters[{n!r}]: repeated wavelengths.')
+            out[n] = (w, r)
         return out
 
     def _check_supersample(self, insts, ns, exps):
@@ -440,7 +473,7 @@ class load:
         proxy = SimpleNamespace(data=self.data, priors=self.priors, non_linear=self.non_linear,
                                 supersample=self.supersample, aliases=self.aliases, rvs=self.rvs,
                                 planet_maps=maps, _ld_string=self._ld_string,
-                                extra_loglikelihood=self.extra_loglikelihood)
+                                extra_loglikelihood=self.extra_loglikelihood, filters=self.filters)
         model = JaxModel.from_fit(proxy, strict=False)
         missing = {k: v for k, v in model.missing.items() if not k.startswith('t_secondary_')}
         if missing or model.problems:
@@ -504,6 +537,8 @@ class load:
             h.update(f'extra {_describe_function(self.extra_loglikelihood)}'.encode())
         for k, m in sorted(self.planet_maps.items()):
             h.update(f'map {k} {json.dumps(m.spec(fingerprint=True), sort_keys=True)}'.encode())
+        for n, (w, r) in sorted(getattr(self, 'filters', {}).items()):
+            h.update(f'filter {n}'.encode() + np.ascontiguousarray(w).tobytes() + np.ascontiguousarray(r).tobytes())
         if model_options:
             h.update(json.dumps(model_options, sort_keys=True).encode())
         return h.hexdigest()
@@ -518,7 +553,8 @@ class load:
         ``_rv`` regressor files) into
         ``folder`` (default ``out_folder``): ``osiris.load(input_folder=folder)``
         reads them back. Non-linear functions, limb-darkening laws, supersampling,
-        groups and maps are not stored in these files (pass them again, as in juliet)."""
+        groups, maps and filters are not stored in these files (pass them again, as in
+        juliet)."""
         from . import io as _io
         folder = folder or self.out_folder
         if folder is None:

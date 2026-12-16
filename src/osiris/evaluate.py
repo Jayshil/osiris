@@ -124,6 +124,31 @@ class JaxEvaluator:
         mm, pp, gg, ll = self._map(self._fn[name], x, self._chunk(name))
         return dict(model=mm, planet=pp, gp=gg, linear=ll)
 
+    def phase_curve(self, name, planet='p1', nsamples=1000, ngrid=720):
+        """Phase curve of ``planet`` in dataset ``name`` for posterior draws: ``(phase, F,
+        derived)`` with ``phase`` from :func:`osiris.utils.phase_grid`, ``F`` the planet
+        flux ``(ngrid, n)`` (relative to the star, without the eclipse) and ``derived``
+        the model-specific quantities (:meth:`JaxModel.phase_curve_parameters`), arrays of
+        ``n`` draws."""
+        from .utils import phase_grid
+        key = ('pc', name, planet, ngrid)
+        phase = phase_grid(ngrid)
+        if key not in self._fn:
+            m = self.model
+            ph = jnp.asarray(phase)
+            names = sorted(m.phase_curve_parameters(m.params(jnp.asarray(self.results.flat()[0][0])),
+                                                    name, planet))
+
+            def one(q):
+                pv = m.params(q)
+                d = m.phase_curve_parameters(pv, name, planet)
+                return [m.planet_phase_curve(pv, name, planet, ph)] + [d[k] for k in names]
+
+            self._fn[key] = (jax.jit(jax.vmap(one)), names)
+        f, names = self._fn[key]
+        out = self._map(f, self.draws(nsamples), 64)
+        return phase, out[0].T, dict(zip(names, out[1:]))
+
     def lc(self, name, nsamples=1000, components=False):
         c = self.components(name, self.draws(nsamples))
         out = dict(model=np.nanmedian(c['model'], axis=0))

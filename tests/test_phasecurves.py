@@ -1,0 +1,618 @@
+"""Physical phase curves: Lambertian, kelp (homogeneous and inhomogeneous reflection,
+thermal emission) and Hu et al. (2015).
+
+The functions of :mod:`osiris.models.phasecurves` are compared with kelp's own code
+(``_kelp_ref``: a copy of ``kelp/jax/jax.py`` with float64 constants), with scipy and with
+direct quadrature; the models of :func:`osiris.load` with juliet's (its Lambertian and kelp
+models, with kelp's code from ``_kelp_ref``); the fits recover simulated phase curves
+(slow).
+"""
+import os
+import warnings
+
+import numpy as np
+import pytest
+
+import jax
+import jax.numpy as jnp
+
+import osiris
+from osiris.models import phasecurves as pc
+import _kelp_ref as kelp
+
+T0 = 2460000.0
+PER = 2.72
+
+
+def _quiet(f, *a, **kw):
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        return f(*a, **kw)
+
+
+def _kelp_unnormalised(phases, w0, wp, x1, x2, ag):
+    """kelp's inhomogeneous model before its normalisation (``jnp.max`` replaced by 1):
+    ``(F, g)``."""
+    import types
+    real = kelp.jnp
+    kelp.jnp = types.SimpleNamespace(**{n: getattr(jnp, n) for n in dir(jnp) if not n.startswith('__')})
+    kelp.jnp.max = lambda x: 1.
+    try:
+        f, g, _ = kelp.reflected_phase_curve_inhomogeneous(phases, w0, wp, x1, x2, ag, 1.)
+    finally:
+        kelp.jnp = real
+    return np.asarray(f) / 1e6 / ag, float(g)
+
+
+# ----------------------------------------------------------------------
+# Functions
+# ----------------------------------------------------------------------
+PHASES = np.linspace(0.0013, 0.9987, 400)           # avoids 0.5 (full phase), where kelp is NaN
+ALPHA = 2. * np.pi * PHASES - np.pi
+
+
+@pytest.mark.parametrize('omega, g', [(0.5, 0.2), (0.9, -0.3), (0.99, 0.7), (0.05, 0.)])
+def test_homogeneous_reflection_against_kelp(omega, g):
+    f, ag_k, _ = kelp.reflected_phase_curve(PHASES, omega, g, 10.)
+    psi, ag = pc.homogeneous_reflection(jnp.asarray(ALPHA), omega, g)
+    assert float(ag) == pytest.approx(float(ag_k), rel=1e-14)
+    mine, f = 1e6 * float(ag) * np.asarray(psi) / 100., np.asarray(f)
+    far = np.pi - np.abs(ALPHA) > 0.05          # near the transit kelp's Psi_0 cancels
+    np.testing.assert_allclose(mine[far], f[far], rtol=1e-9)
+    assert np.max(np.abs(mine - f)) < 1e-8 * f.max()
+
+
+def test_homogeneous_reflection_limits_and_gradients():
+    psi, _ = pc.homogeneous_reflection(jnp.array([0., np.pi, -np.pi, 1e-12]), 0.5, 0.2)
+    np.testing.assert_allclose(np.asarray(psi), [1., 0., 0., 1.], atol=1e-15)
+    a = jnp.array([0., 1e-9, 1e-4, 1., np.pi - 1e-6, np.pi])
+    gr = np.asarray(jax.vmap(jax.grad(lambda x: pc.homogeneous_reflection(x, 0.5, 0.2)[0]))(a))
+    assert np.all(np.isfinite(gr))
+    gp = jax.grad(lambda q: pc.homogeneous_reflection(jnp.asarray(ALPHA), q[0], q[1])[0].sum())
+    assert np.all(np.isfinite(np.asarray(gp(jnp.array([0.5, 0.2])))))
+
+
+CASES = [(0.3, 0.5, -0.4, 0.6, 0.3), (0.1, 0.8, 0.2, 1.2, 0.25), (0.5, 0.3, -1.3, -0.2, 0.35),
+         (0.2, 0.6, -1.5, 1.5, 0.2), (0.4, 0.4, 0., 0., 0.3)]
+
+
+@pytest.mark.parametrize('w0, wp, x1, x2, ag', CASES)
+def test_inhomogeneous_reflection_against_kelp(w0, wp, x1, x2, ag):
+    """The flux before normalisation equals kelp's (away from the transit, where kelp's
+    terms cancel to round-off), and so does ``g``; the normalisation is the maximum over
+    the orbit (kelp's over a dense set of phases)."""
+    Fk, gk = _kelp_unnormalised(PHASES, w0, wp, x1, x2, ag)
+    psi, g, ok = pc.inhomogeneous_reflection(jnp.asarray(ALPHA), w0, wp, x1, x2, ag)
+    assert bool(ok) and float(g) == pytest.approx(gk, rel=1e-12)
+    F = np.asarray(pc.inhomogeneous_sobolev(jnp.asarray(ALPHA), w0, wp, x1, x2, g))
+    far = np.pi - np.abs(ALPHA) > 1e-2
+    assert np.max(np.abs(F - Fk)[far]) < 1e-12 * np.max(np.abs(Fk))
+    assert np.max(np.abs(F - Fk)) < 1e-8 * np.max(np.abs(Fk))
+    dense = (np.arange(200000) + 0.37) / 200000
+    fk, _, _ = kelp.reflected_phase_curve_inhomogeneous(np.concatenate([PHASES, dense]), w0, wp, x1, x2, ag, 1.)
+    # (the band's edges make kinks: the maximum is found to ~1e-6)
+    np.testing.assert_allclose(1e6 * ag * np.asarray(psi), np.asarray(fk)[:PHASES.size], rtol=0,
+                               atol=1e-5 * np.max(np.asarray(fk)))
+
+
+def test_inhomogeneous_reflection_smooth_and_finite():
+    """No step at full phase (kelp counts the band twice at alpha = 0), the flux vanishes
+    smoothly at the transit, gradients are finite everywhere."""
+    def F(x):
+        return pc.inhomogeneous_sobolev(x, 0.3, 0.5, -0.4, 0.6, 0.1)
+
+    f0 = float(F(jnp.asarray(0.)))
+    for h in (1e-4, 1e-6):
+        assert abs(float(F(jnp.asarray(h))) - f0) < 1e-3 * h * 10
+        assert abs(float(F(jnp.asarray(-h))) - f0) < 1e-3 * h * 10
+    d = np.logspace(-9, -1, 9)
+    near = np.asarray(F(jnp.asarray(np.pi - d)))
+    np.testing.assert_allclose(near[:-2] / d[:-2] ** 2, near[-3] / d[-3] ** 2, rtol=1e-6)
+    a = jnp.asarray(np.concatenate([[0., np.pi, -np.pi], ALPHA, np.pi - d]))
+    g = np.asarray(jax.vmap(jax.grad(lambda x: pc.inhomogeneous_reflection(x, 0.3, 0.5, -0.4, 0.6, 0.3)[0]))(a))
+    assert np.all(np.isfinite(g))
+    gp = jax.grad(lambda q: pc.inhomogeneous_reflection(jnp.asarray(ALPHA), *q)[0].sum())
+    assert np.all(np.isfinite(np.asarray(gp(jnp.array([0.3, 0.5, -0.4, 0.6, 0.3])))))
+    # not allowed: x1 > x2, w0 + wp > 1, no g for this geometric albedo
+    for args in [(0.3, 0.5, 0.6, -0.4, 0.3), (0.6, 0.5, -0.4, 0.6, 0.3), (0.3, 0.5, -0.4, 0.6, 0.01)]:
+        assert not bool(pc.inhomogeneous_reflection(jnp.asarray(ALPHA), *args)[2])
+
+
+def test_band_planck_table():
+    for lo, hi in [(0.45, 0.75), (3., 5.), (5., 12.)]:
+        wl = np.linspace(lo * 0.9, hi * 1.1, 300) * 1e-6
+        tr = np.exp(-0.5 * ((wl * 1e6 - 0.5 * (lo + hi)) / (0.25 * (hi - lo))) ** 2)
+        tab = pc.band_planck_table(wl, tr)
+        T = np.array([30., 300., 1000., 1234.5, 2500., 6000., 9876., 31000.])
+        direct = np.array([np.trapezoid(kelp.blackbody_lambda(wl, t) * tr, wl) for t in T])
+        np.testing.assert_allclose(np.asarray(pc.band_planck(tab, jnp.asarray(T))), direct, rtol=1e-9)
+        assert float(pc.band_planck(tab, jnp.asarray(0.5))) == 0.
+        assert float(pc.band_planck(tab, jnp.asarray(-10.))) == 0.
+
+
+def test_periodic_interpolation():
+    f = lambda a: np.exp(0.5 * np.cos(a - 0.3)) + 0.2 * np.sin(3. * a)
+    a = np.linspace(-4., 4., 777)
+    # cubic Hermite with spectral derivatives: h^4 f'''' / 384 = 1e-9 for this f
+    assert np.max(np.abs(np.asarray(pc.periodic_interp(jnp.asarray(f(pc.PHASE_GRID)), jnp.asarray(a))) - f(a))) < 2e-9
+    assert np.max(np.abs(np.asarray(pc.periodic_interp(jnp.asarray(np.cos(pc.PHASE_GRID - 0.3)), jnp.asarray(a)))
+                         - np.cos(a - 0.3))) < 1e-10
+
+
+def _filter(lo=0.45, hi=0.85, n=40):
+    wl = np.linspace(lo - 0.05, hi + 0.15, n) * 1e-6
+    return wl, ((wl > lo * 1e-6) & (wl < hi * 1e-6)).astype(float)
+
+
+KELP_THERMAL = dict(hotspot_offset=np.radians(20.), omega_drag=4.5, alpha=0.6, c11=0.18, teff=8000.,
+                    a=2.587, p=0.0696, fprime=1. / np.sqrt(2.))
+
+
+def test_kelp_thermal_against_kelp():
+    """kelp's sum over its longitude grid converges to the quadrature of osiris as the grid
+    gets finer (juliet's default 75 x 5 grid is off by 1e-3 of the peak)."""
+    wl, tr = _filter()
+    a = KELP_THERMAL
+    Fg = np.asarray(pc.kelp_thermal_grid(**a, table=pc.band_planck_table(wl, tr)))
+    sel = np.arange(0, pc.NGRID, 32)
+    err = []
+    for nphi, nth in [(75, 5), (300, 30), (900, 90)]:
+        th2, ph2 = np.meshgrid(np.linspace(0, np.pi, nth), np.linspace(-2 * np.pi, 2 * np.pi, nphi))
+        fk, _ = kelp.thermal_phase_curve(pc.PHASE_GRID[sel], a['hotspot_offset'], a['omega_drag'], a['alpha'],
+                                         a['c11'], a['teff'], a['a'], a['p'] / a['a'], 0., th2, ph2, wl, tr,
+                                         a['fprime'])
+        err.append(np.max(np.abs(np.asarray(fk) - Fg[sel])) / Fg.max())
+    assert 3e-4 < err[0] < 3e-3
+    assert err[2] < 1e-5 and err[2] < err[1] / 5.
+
+
+def test_kelp_thermal_quadrature_converged():
+    wl = np.linspace(4., 6., 60) * 1e-6
+    tab = pc.band_planck_table(wl, np.ones_like(wl))
+    a = dict(hotspot_offset=np.radians(-30.), omega_drag=1., alpha=1.2, c11=0.35, teff=5000., a=5., p=0.12,
+             fprime=1. / np.sqrt(2.))
+    F = np.asarray(pc.kelp_thermal_grid(**a, table=tab))
+    old = pc.NLON, pc.NLAT, pc._GL_LON, pc._WL_LON, pc._GL_LAT, pc._WL_LAT
+    try:
+        pc.NLON, pc.NLAT = 64, 40
+        pc._GL_LON, pc._WL_LON = np.polynomial.legendre.leggauss(64)
+        pc._GL_LAT, pc._WL_LAT = np.polynomial.legendre.leggauss(40)
+        F2 = np.asarray(pc.kelp_thermal_grid(**a, table=tab))
+    finally:
+        pc.NLON, pc.NLAT, pc._GL_LON, pc._WL_LON, pc._GL_LAT, pc._WL_LAT = old
+    assert np.max(np.abs(F - F2)) < 1e-7 * F.max()
+    # kelp's sign, as juliet calls it: a positive offset peaks after the eclipse
+    F = np.asarray(pc.kelp_thermal_grid(**KELP_THERMAL, table=pc.band_planck_table(*_filter())))
+    assert 0. < pc.PHASE_GRID[np.argmax(F)] < np.radians(40.)
+
+
+def _hu_reference(eps, xi):
+    """Periodic solution of dP/dxi = (max(cos xi, 0) - P^4) / eps with scipy (Radau)."""
+    from scipy.integrate import solve_ivp
+    from scipy.optimize import brentq
+
+    def run(P0):
+        return solve_ivp(lambda x, P: (max(np.cos(x), 0.) - P ** 4) / eps, (-np.pi, np.pi), [P0],
+                         method='Radau', rtol=1e-12, atol=1e-14, dense_output=True)
+
+    P0 = brentq(lambda q: run(q).y[0, -1] - q, 1e-6, 1.5, xtol=1e-15)
+    return run(P0).sol(xi)[0]
+
+
+def test_hu_profile_against_scipy():
+    pytest.importorskip('scipy')
+    xi = -np.pi + 2. * np.pi * np.arange(1024) / 1024
+    for e in (1e-3, 0.0123, 0.3, 1., 7.7, 100., 5e3, 10 ** -1.0125):
+        ref = _hu_reference(e, xi)
+        assert np.max(np.abs(np.asarray(pc.hu_profile(jnp.asarray(e))) - ref)) < 5e-6, e
+        mirror = ref[(-np.arange(1024)) % 1024]
+        assert np.max(np.abs(np.asarray(pc.hu_profile(jnp.asarray(-e))) - mirror)) < 5e-6, e
+    # eps > 0: the photosphere moves east, the hottest longitude is east of the substellar point
+    P = np.asarray(pc.hu_profile(jnp.asarray(1.)))
+    assert 15. < np.degrees(xi[np.argmax(P)]) < 25.
+    np.testing.assert_allclose(np.asarray(pc.hu_profile(jnp.asarray(0.))), np.maximum(np.cos(xi), 0.) ** 0.25)
+    np.testing.assert_allclose(np.asarray(pc.hu_profile(jnp.asarray(1e9))), np.pi ** -0.25, atol=1e-8)
+    for e in (-3., 1e-4, 0.5, 2e4):
+        assert np.isfinite(float(jax.grad(lambda x: pc.hu_profile(x).sum())(e)))
+
+
+def test_hu_reflection_against_quadrature():
+    from scipy.integrate import quad
+
+    def brute(a, x1, x2):
+        lo, hi = max(-np.pi / 2, -np.pi / 2 - a), min(np.pi / 2, np.pi / 2 - a)
+        tot = 0.
+        for l, h in [(-np.pi / 2, x1), (x2, np.pi / 2)]:
+            l2, h2 = max(l, lo), min(h, hi)
+            if h2 > l2:
+                tot += quad(lambda x: np.cos(x) * np.cos(x + a), l2, h2, epsabs=1e-14)[0]
+        return 2. / np.pi * tot
+
+    al = np.linspace(-np.pi, np.pi, 151)
+    for x1, x2 in [(-0.3, 0.8), (-1.5, -0.2), (0.4, 1.5), (0.2, 0.2)]:
+        m = np.asarray(pc.hu_reflection_phase(jnp.asarray(al), x1, x2))
+        np.testing.assert_allclose(m, [brute(a, x1, x2) for a in al], atol=1e-14)
+        q = quad(lambda a: brute(a, x1, x2) * abs(np.sin(a)), -np.pi, np.pi, limit=200, points=[0.])[0]
+        assert float(pc.hu_phase_integral(x1, x2)) == pytest.approx(q, abs=1e-8)
+    # an empty band: the Lambert sphere, whose phase integral is 3/2
+    lam = pc.lambert_phase_function(jnp.abs(jnp.sin(al)), jnp.cos(al))
+    np.testing.assert_allclose(np.asarray(pc.hu_reflection_phase(jnp.asarray(al), 0.3, 0.3)), np.asarray(lam),
+                               atol=1e-15)
+    assert float(pc.hu_phase_integral(0.3, 0.3)) == pytest.approx(1.5, abs=1e-12)
+    # a dark band east of the substellar point: brightest after the eclipse, in Hu's and in kelp's model
+    hu = np.asarray(pc.hu_reflection_phase(jnp.asarray(al), 0.2, 1.4))
+    kp = np.asarray(pc.inhomogeneous_reflection(jnp.asarray(al), 0.1, 0.8, 0.2, 1.4, 0.3)[0])
+    assert al[np.argmax(hu)] > 0 and al[np.argmax(kp)] > 0
+
+
+def test_hu_boundaries():
+    P = pc.hu_profile(jnp.asarray(0.5))
+    xi = -np.pi + 2. * np.pi * np.arange(1024) / 1024
+    day = np.abs(xi) <= np.pi / 2
+    for Tc, expect in ((500., (-90., 90.)), (3000., (0., 0.))):
+        np.testing.assert_allclose(np.degrees(np.asarray(pc.hu_boundaries(P, 2000., Tc))), expect)
+    for Tc in (1500., 1800.):
+        x1, x2 = (float(v) for v in pc.hu_boundaries(P, 2000., Tc))
+        hot = xi[day & (2000. * np.asarray(P) > Tc)]
+        assert hot.min() - 2 * np.pi / 1024 < x1 <= hot.min()
+        assert hot.max() <= x2 < hot.max() + 2 * np.pi / 1024
+    g = jax.grad(lambda t: pc.hu_phase_integral(*pc.hu_boundaries(P, 2000., t)))(1500.)
+    assert np.isfinite(float(g)) and float(g) > 0
+
+
+def test_lambert_sphere_against_disk_integration():
+    """``[sin a + (pi - a) cos a] / pi`` is the reflection of a Lambert sphere: the
+    integral of cos(incidence) cos(emission) over the lit, visible surface, normalised at
+    full phase."""
+    lat, wlat = np.polynomial.legendre.leggauss(200)
+    lat, wlat = 0.5 * np.pi * lat, 0.5 * np.pi * wlat
+    for a in (0., 0.4, 1.3, 2.5, 3.):
+        lo, hi = max(-np.pi / 2, a - np.pi / 2), np.pi / 2      # observer longitudes, lit
+        x, w = np.polynomial.legendre.leggauss(200)
+        phi = lo + (hi - lo) * 0.5 * (x + 1.)
+        wphi = (hi - lo) * 0.5 * w
+        I = np.sum(wphi * np.cos(phi) * np.cos(phi - a)) * np.sum(wlat * np.cos(lat) ** 3)
+        assert I / (np.pi * 4. / 3. / 2.) == pytest.approx(float(pc.lambert_phase_function(np.sin(a), np.cos(a))),
+                                                          abs=1e-12)
+
+
+# ----------------------------------------------------------------------
+# Models through the front end
+# ----------------------------------------------------------------------
+def _lc(t, seed=0, sigma=1e-4):
+    rng = np.random.default_rng(seed)
+    return t, 1. + rng.normal(0., sigma, t.size), np.full(t.size, sigma)
+
+
+def _base(insts=('CH',), per=PER):
+    pri = {'P_p1': ('fixed', per), 't0_p1': ('normal', [T0, 0.001]), 'p_p1': ('uniform', [0.06, 0.08]),
+           'b_p1': ('uniform', [0., 0.6]), 'a_p1': ('uniform', [2.4, 2.8]), 'ecc_p1': ('fixed', 0.),
+           'omega_p1': ('fixed', 90.), 't_secondary_p1': ('normal', [T0 + per / 2, 0.003])}
+    for n in insts:
+        pri.update({f'q1_{n}': ('uniform', [0., 1.]), f'q2_{n}': ('uniform', [0., 1.])})
+    return pri
+
+
+MODELS = {
+    'lambert': {'aglambert_p1': ('uniform', [0., 1.])},
+    'kelp_reflection': {'singlescat_p1': ('uniform', [0., 1.]), 'g_p1': ('uniform', [-0.9, 0.9])},
+    'kelp_inhomogeneous': {'agkelp_p1': ('uniform', [0., 0.5]), 'w0_p1': ('uniform', [0., 0.5]),
+                           'wp_p1': ('uniform', [0., 0.5]), 'x1_p1': ('uniform', [-90., 0.]),
+                           'x2_p1': ('uniform', [0., 90.])},
+    'kelp_thermal': {'cml11_p1': ('uniform', [0., 0.3]), 'hotspotoff_p1': ('uniform', [-40., 40.]),
+                     'wdrag_p1': ('fixed', 4.5), 'alpha_p1': ('fixed', 0.6), 'fprime_p1': ('uniform', [0.5, 1.]),
+                     'teff': ('normal', [8000., 100.])},
+    'hu': {'abond_p1': ('uniform', [0., 0.9]), 'epsilon_p1': ('uniform', [-10., 10.]),
+           'fgreen_p1': ('uniform', [1., 2.]), 'tcond_p1': ('uniform', [1000., 3000.]),
+           'kappa_p1': ('uniform', [0., 3.]), 'teff': ('normal', [8000., 100.])},
+    'hu_reflection': {'refl0_p1': ('uniform', [0., 0.5]), 'refl1_p1': ('uniform', [0., 0.5]),
+                      'xi1_p1': ('uniform', [-90., 0.]), 'xi2_p1': ('uniform', [0., 90.])},
+}
+
+
+def _dataset(kinds, t=None, nuisance=True, **kw):
+    t = T0 + np.linspace(-0.2, PER + 0.2, 800) if t is None else t
+    pri = _base()
+    for k in kinds:
+        pri.update(MODELS[k])
+    if nuisance:
+        pri.update({'mdilution_CH': ('fixed', 1.), 'mflux_CH': ('normal', [0., 1e-3]),
+                    'sigma_w_CH': ('loguniform', [1., 1e4])})
+    tt, y, e = _lc(t)
+    kw.setdefault('filters', {'CH': _filter()})
+    return _quiet(osiris.load, priors=pri, t_lc={'CH': tt}, y_lc={'CH': y}, yerr_lc={'CH': e}, **kw)
+
+
+def _direct(kind, pv, alpha, model, cosi):
+    """The planet flux of one model at phase angles ``alpha`` (circular orbit) from the
+    functions."""
+    a, p = float(pv['a_p1']), float(pv['p_p1'])
+    pa2 = (p / a) ** 2
+    if kind == 'lambert':                       # cos(phase angle) = cos(alpha) sin i
+        c = jnp.cos(alpha) * jnp.sqrt(1. - cosi ** 2)
+        return pv['aglambert_p1'] * pa2 * pc.lambert_phase_function(jnp.sqrt(1. - c ** 2), c)
+    if kind == 'kelp_reflection':
+        psi, ag = pc.homogeneous_reflection(alpha, pv['singlescat_p1'], pv['g_p1'])
+        return ag * psi * pa2
+    if kind == 'kelp_inhomogeneous':
+        psi, _, _ = pc.inhomogeneous_reflection(alpha, pv['w0_p1'], pv['wp_p1'], jnp.radians(pv['x1_p1']),
+                                                jnp.radians(pv['x2_p1']), pv['agkelp_p1'])
+        return pv['agkelp_p1'] * psi * pa2
+    band = model.config['CH']['band']
+    if kind == 'kelp_thermal':
+        Fg = pc.kelp_thermal_grid(jnp.radians(pv['hotspotoff_p1']), pv['wdrag_p1'], pv['alpha_p1'], pv['cml11_p1'],
+                                  pv['teff'], a, p, pv['fprime_p1'], band)
+        return pc.periodic_interp(Fg, alpha)
+    if kind == 'hu_reflection':
+        lam = pc.lambert_phase_function(jnp.abs(jnp.sin(alpha)), jnp.cos(alpha))
+        x1, x2 = jnp.radians(pv['xi1_p1']), jnp.radians(pv['xi2_p1'])
+        return 2. / 3. * pa2 * (pv['refl0_p1'] * lam + pv['refl1_p1'] * pc.hu_reflection_phase(alpha, x1, x2))
+    if kind == 'hu':
+        P = pc.hu_profile(pv['epsilon_p1'])
+        T0e = pv['teff'] / np.sqrt(a) * (1. - pv['abond_p1']) ** 0.25
+        x1, x2 = pc.hu_boundaries(P, T0e, pv['tcond_p1'])
+        r0 = pv['abond_p1'] / (1. + 2. / 3. * pv['kappa_p1'] * pc.hu_phase_integral(x1, x2))
+        r1 = pv['kappa_p1'] * r0
+        lam = pc.lambert_phase_function(jnp.abs(jnp.sin(alpha)), jnp.cos(alpha))
+        Fg = pc.hu_thermal_grid(P, pv['abond_p1'], pv['fgreen_p1'], pv['teff'], a, p, band)
+        return pc.periodic_interp(Fg, alpha) + 2. / 3. * pa2 * (r0 * lam + r1 * pc.hu_reflection_phase(alpha, x1, x2))
+
+
+@pytest.mark.parametrize('kind', list(MODELS))
+def test_models_through_load(kind):
+    """The phase curve of each model is wired as ``transit x (1 + F_planet x visible)``:
+    out of the transit and eclipse the planet model is ``1 + F_planet`` (the functions at
+    the circular phase angle), inside the eclipse 1; gradients are finite, also at the
+    centres of the transit and the eclipse (points exactly there)."""
+    t = T0 + np.concatenate([np.linspace(-0.2, PER + 0.2, 800), [0., PER / 2, PER]])
+    ds = _dataset([kind], t=t)
+    assert ds.models['CH'] == dict(transit=True, eclipse=True, phasecurve=True, ld=True, map=False)
+    m = ds.model()
+    ps = m.prior_set
+    draws = ps.sample(np.random.default_rng(1), 12)
+    nvalid = 0
+    for x in draws:
+        pv = m.params(jnp.asarray(x))
+        if not np.isfinite(float(m.log_likelihood(x))):
+            continue
+        nvalid += 1
+        P, a, p, cosi, ecc, wr, tsec, t0e = m._eclipse_frame(pv, m.config['CH']['planets'][0])
+        tt = jnp.asarray(m.data['CH']['t'])
+        M = np.asarray(m.planet_model(pv, 'CH', tt))
+        ph = ((np.asarray(tt) - float(t0e)) / PER) % 1.
+        alpha = jnp.asarray(2. * np.pi * ph - np.pi)
+        F = np.asarray(_direct(kind, pv, alpha, m, cosi))
+        dur = 0.08                                       # in phase: well outside the events
+        out = (np.abs(ph - 0.5) > dur) & (np.minimum(ph, 1. - ph) > dur)
+        np.testing.assert_allclose(M[out] - 1., F[out], rtol=0, atol=1e-13)
+        # (the phase from the times near 2.46e6 d is rounded to ~1e-10)
+        np.testing.assert_allclose(np.asarray(m.planet_phase_curve(pv, 'CH', 'p1', jnp.asarray(ph - 0.5))), F,
+                                   rtol=0, atol=1e-8 * np.abs(F).max())
+        mid = np.abs(np.asarray(tt) - float(tsec)) < 0.01   # total eclipse
+        np.testing.assert_allclose(M[mid], np.asarray(m.planet_model(pv, 'CH', tt, parts=True)[1][0])[mid])
+        assert np.all(np.abs(M[mid] - 1.) < 1e-12)
+        assert np.all(np.isfinite(np.asarray(jax.grad(m.log_density)(jnp.asarray(x)))))
+    assert nvalid >= 4
+
+
+def test_prior_rules_and_errors():
+    # every missing parameter at once, with the teff and filter needs
+    pri = _base()
+    pri.update({'cml11_p1': ('uniform', [0., 0.3]), 'abond_p1': ('uniform', [0., 1.]),
+                'tcond_p1': ('uniform', [1e3, 3e3]), 'x1prime_p1': ('uniform', [-1., 0.]),
+                'agkelp_p1': ('uniform', [0., 1.])})
+    with pytest.raises(osiris.MissingPriorError) as err:
+        _quiet(osiris.load, priors=pri, t_lc={'CH': _lc(T0 + np.linspace(0, 1, 50))[0]},
+               y_lc={'CH': np.ones(50)}, yerr_lc={'CH': np.full(50, 1e-4)})
+    missing = set(err.value.missing)
+    assert {'hotspotoff_p1', 'wdrag_p1', 'alpha_p1', 'fprime_p1', 'epsilon_p1', 'fgreen_p1', 'kappa_p1',
+            'w0_p1', 'wp_p1', 'x2prime_p1', 'teff'} <= missing
+    assert 'x1_p1' not in missing and 'fp_p1' not in missing
+    assert any('filters=' in p for p in err.value.problems)
+    # fp is not used by a physical model alone
+    with pytest.raises(osiris.MissingPriorError, match='is not used'):
+        _quiet(osiris.load, priors=dict(_base(), aglambert_p1=('uniform', [0., 1.]), fp_p1=('uniform', [0., 1e-3]),
+                                        **_nuisance()), **_data())
+    # but it is with a sinusoidal term, which needs it
+    ds = _quiet(osiris.load, priors=dict(_base(), aglambert_p1=('uniform', [0., 1.]), fp_p1=('uniform', [0., 1e-3]),
+                                         phaseoffset_p1=('uniform', [-30., 30.]), **_nuisance()), **_data())
+    assert ds.model().config['CH']['planets'][0]['fp'] == 'fp_p1'
+    # phase curves need a transit model
+    pri = {k: v for k, v in _base().items() if k[:2] != 'q1' and k[:2] != 'q2'}
+    with pytest.raises(ValueError, match='limb-darkening'):
+        _quiet(osiris.load, priors=dict(pri, aglambert_p1=('uniform', [0., 1.]), **_nuisance()), **_data())
+    # fprime does not switch on an fp eclipse (names are matched as whole words)
+    ds = _dataset(['kelp_thermal'])
+    assert 'fp' not in ds.model().config['CH']['planets'][0]
+    # filters: metres, and checked
+    with pytest.raises(ValueError, match='metres'):
+        _dataset(['kelp_thermal'], filters={'CH': (np.linspace(0.4, 1., 10), np.ones(10))})
+    with pytest.raises(TypeError, match="prior on 'teff'"):
+        _dataset(['kelp_thermal']).fit(stellar_teff=8000.)
+    with pytest.raises(ValueError, match='unknown instrument'):
+        _dataset(['kelp_thermal'], filters={'XX': _filter()})
+    # kelp and Hu et al. assume a circular orbit: a warning for an eccentric one
+    pri = dict(_base(), **MODELS['kelp_reflection'], **_nuisance())
+    pri.update(ecc_p1=('uniform', [0., 0.1]), omega_p1=('uniform', [0., 360.]))
+    with pytest.warns(UserWarning, match='circular'):
+        osiris.load(priors=pri, **_data()).model()
+
+
+def _nuisance():
+    return {'mdilution_CH': ('fixed', 1.), 'mflux_CH': ('normal', [0., 1e-3]), 'sigma_w_CH': ('loguniform', [1., 1e4])}
+
+
+def _data(n=200):
+    t, y, e = _lc(T0 + np.linspace(-0.2, PER + 0.2, n))
+    return dict(t_lc={'CH': t}, y_lc={'CH': y}, yerr_lc={'CH': e})
+
+
+def test_hu_is_not_combined_with_other_physical_models():
+    """Hu et al.'s model has reflection and thermal emission: with another physical model
+    for the same planet and instrument one would be counted twice (an error naming both);
+    on different instruments they are fine, and so are the other models together."""
+    for other in ('hu_reflection', 'lambert', 'kelp_reflection', 'kelp_thermal'):
+        with pytest.raises(osiris.MissingPriorError, match='counted twice') as err:
+            _dataset(['hu', other])
+        key = osiris.priors.PHASE_CURVE_MODELS[other][0]
+        assert any('abond_p1' in p and f'{key}_p1' in p for p in err.value.problems)
+    # with the cloud parameters as well (the case of the guide)
+    with pytest.raises(osiris.MissingPriorError, match='refl0_p1'):
+        _dataset(['hu', 'hu_reflection'])
+    # per instrument: Hu et al. for CH, Hu et al.'s reflection for another instrument
+    pri = dict(_base(insts=('CH', 'CX')), teff=('normal', [8000., 100.]))
+    pri.update({k + '_CH': v for k, v in MODELS['hu'].items() if k != 'teff'})
+    pri.update({k + '_CX': v for k, v in MODELS['hu_reflection'].items()})
+    for n in ('CH', 'CX'):
+        pri.update({f'mdilution_{n}': ('fixed', 1.), f'mflux_{n}': ('normal', [0., 1e-3]),
+                    f'sigma_w_{n}': ('loguniform', [1., 1e4])})
+    tt, y, e = _lc(T0 + np.linspace(-0.2, PER + 0.2, 200))
+    ds = _quiet(osiris.load, priors=pri, t_lc={'CH': tt, 'CX': tt}, y_lc={'CH': y, 'CX': y},
+                yerr_lc={'CH': e, 'CX': e}, filters={'CH': _filter(), 'CX': _filter()})
+    cfg = ds.model().config
+    assert [c['kind'] for c in cfg['CH']['planets'][0]['pc']] == ['hu']
+    assert [c['kind'] for c in cfg['CX']['planets'][0]['pc']] == ['hu_reflection']
+    # the other models still add
+    assert len(_dataset(['lambert', 'kelp_thermal']).model().config['CH']['planets'][0]['pc']) == 2
+
+
+def test_filters_change_the_fingerprint_and_the_batch_key():
+    from osiris.batch import structure
+    a = _dataset(['kelp_thermal'])
+    b = _dataset(['kelp_thermal'], filters={'CH': _filter(0.5, 0.9)})
+    assert a.fingerprint() != b.fingerprint()
+    assert structure(a.model()) != structure(b.model())
+    assert structure(a.model()) == structure(_dataset(['kelp_thermal']).model())
+
+
+# ----------------------------------------------------------------------
+# Against juliet
+# ----------------------------------------------------------------------
+def _juliet_with_kelp():
+    """juliet with its physical phase curves, kelp's functions from ``_kelp_ref``."""
+    juliet = pytest.importorskip('juliet')
+    with open(os.path.join(os.path.dirname(juliet.__file__), 'fit.py')) as f:
+        has = 'LambertPCFit' in f.read()
+    if not has:
+        pytest.skip('this juliet has no Lambertian or kelp phase curves')
+    import juliet.utils as ju
+    from scipy.interpolate import interp1d
+    ju.jitted_homo_refl_pc = jax.jit(kelp.reflected_phase_curve)
+    ju.jitted_inhomo_refl_pc = kelp.reflected_phase_curve_inhomogeneous
+    ju.interp1d = interp1d
+    return juliet
+
+
+@pytest.mark.reference
+def test_lambertian_and_kelp_reflection_against_juliet(tmp_path):
+    """juliet's Lambertian (eccentric orbit, with a sinusoidal term, per instrument) and kelp
+    homogeneous reflection (alone, with a Cowan & Agol term, with light-travel delay):
+    the models agree to batman's precision. (juliet's kelp inhomogeneous model is
+    normalised over the data's phases and its thermal model sums kelp's coarse grid: those
+    are compared with kelp above.)"""
+    _juliet_with_kelp()
+    import test_models as tm
+    per = 1.5
+    t = tm.T0 + np.linspace(-0.2, per + 0.2, 700)
+    lcs = {'PC': tm._lc(t, 6, nch=2, depth=0.01, fp=3e-4, per=per),
+           'PS': tm._lc(t, 7, nch=2, depth=0.01, fp=3e-4, per=per)}
+    base = {'P_p1': ('fixed', per), 't0_p1': ('normal', [tm.T0, 0.001]), 'p_p1': ('uniform', [0.09, 0.11]),
+            'b_p1': ('uniform', [0., 0.6]), 'a_p1': ('uniform', [4.5, 5.5]),
+            'q1_PC': ('uniform', [0., 1.]), 'q2_PC': ('uniform', [0., 1.]),
+            'q1_PS': ('uniform', [0., 1.]), 'q2_PS': ('uniform', [0., 1.]),
+            't_secondary_p1': ('normal', [tm.T0 + per / 2, 0.003])}
+    circ = {'ecc_p1': ('fixed', 0.), 'omega_p1': ('fixed', 90.)}
+    cases = [
+        dict(base, secosomega_p1=('uniform', [-0.2, 0.2]), sesinomega_p1=('uniform', [-0.2, 0.2]),
+             aglambert_p1=('uniform', [0., 1.])),
+        dict(base, **circ, aglambert_p1_PC=('uniform', [0., 1.]), aglambert_p1_PS=('uniform', [0., 1.]),
+             fp_p1_PS=('uniform', [1e-4, 5e-4]), phaseoffset_p1_PS=('uniform', [-30., 30.])),
+        dict(base, **circ, singlescat_p1=('uniform', [0., 1.]), g_p1=('uniform', [-0.9, 0.9])),
+        dict(base, **circ, singlescat_p1_PC=('uniform', [0., 1.]), g_p1_PC=('uniform', [-0.9, 0.9]),
+             fp_p1=('uniform', [1e-4, 5e-4]), C1_p1=('uniform', [0, 1e-4]), D1_p1=('uniform', [-5e-5, 5e-5])),
+    ]
+    for i, pri in enumerate(cases):
+        ds = tm._load(lcs, pri, tmp_path / str(i))
+        assert tm._compare(ds) < 5e-8
+    pri = {k: v for k, v in cases[2].items() if k != 't_secondary_p1'}
+    ds = tm._load(lcs, pri, tmp_path / 'ltt')
+    assert tm._compare(ds, light_travel_delay=True, stellar_radius=1.2) < 5e-8
+
+
+# ----------------------------------------------------------------------
+# Fits
+# ----------------------------------------------------------------------
+SHORT = dict(nchains=2, nwarmup=100, nsamples=100, progress=False)
+
+
+def _simulate(kinds, truth, n=1500, sigma=40e-6, seed=5):
+    """Light curve from the osiris model itself at ``truth`` (and its dataset to fit)."""
+    t = T0 + np.linspace(-0.15, PER + 0.15, n)
+    ds = _dataset(kinds, t=t)
+    m = ds.model()
+    pv = {k: jnp.asarray(float(truth.get(k, np.atleast_1d(v['hyperparameters'])[0])))
+          for k, v in ds.priors.items()}
+    y = np.asarray(m.planet_model(pv, 'CH', jnp.asarray(t)))
+    y = y + np.random.default_rng(seed).normal(0., sigma, n)
+    return t, y, np.full(n, sigma)
+
+
+TRUTH = {'t0_p1': T0, 'p_p1': 0.07, 'b_p1': 0.3, 'a_p1': 2.6, 'q1_CH': 0.3, 'q2_CH': 0.3,
+         't_secondary_p1': T0 + PER / 2, 'mflux_CH': 0., 'sigma_w_CH': 10., 'teff': 8000.}
+
+
+def test_fit_summary_and_reload(tmp_path):
+    """A short fit of a Lambertian + kelp thermal phase curve: the summary has the phase-curve
+    rows, the filters come back with ``fit.load`` and give the same models."""
+    truth = dict(TRUTH, aglambert_p1=0.3, cml11_p1=0.15, hotspotoff_p1=20., fprime_p1=0.7)
+    t, y, e = _simulate(['lambert', 'kelp_thermal'], truth, n=400)
+    pri = dict(_base(), **MODELS['lambert'], **MODELS['kelp_thermal'], **_nuisance())
+    for k in ('t0_p1', 'p_p1', 'b_p1', 'a_p1', 'q1_CH', 'q2_CH', 'teff', 'fprime_p1', 'hotspotoff_p1',
+              't_secondary_p1'):
+        pri[k] = ('fixed', truth[k])
+    ds = _quiet(osiris.load, priors=pri, t_lc={'CH': t}, y_lc={'CH': y}, yerr_lc={'CH': e},
+                filters={'CH': _filter()}, out_folder=str(tmp_path / 'fit'))
+    res = _quiet(ds.fit, **SHORT)
+    tab = res.summary()
+    rows = set(tab['name'])
+    for k in ('fday', 'fnight', 'fmax', 'fmin', 'pcamp'):
+        assert f'{k}_p1_CH_ppm' in rows
+    assert {'pcoffset_p1_CH_deg', 'pcoffmin_p1_CH_deg', 'lambert_Ab_p1_CH'} <= rows
+    s = res.phase_curve_samples('p1', 'CH', nsamples=50)
+    assert s['flux'].shape == (720, 50) and np.all(s['fmax'] >= s['fday'])
+    back = _quiet(osiris.fit.load, str(tmp_path / 'fit'))
+    assert set(back.dataset.filters) == {'CH'}
+    np.testing.assert_array_equal(back.dataset.filters['CH'][0], _filter()[0])
+    m1, m2 = res.lc.evaluate('CH'), back.lc.evaluate('CH')
+    np.testing.assert_allclose(m1, m2, rtol=0, atol=1e-14)
+    with pytest.raises(RuntimeError, match='different fit'):
+        _quiet(osiris.load, priors=pri, t_lc={'CH': t}, y_lc={'CH': y}, yerr_lc={'CH': e},
+               filters={'CH': _filter(0.5, 0.9)}, out_folder=str(tmp_path / 'fit')).fit(**SHORT)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize('kinds, truth, check', [
+    (['lambert'], {'aglambert_p1': 0.4}, ['aglambert_p1']),
+    (['kelp_reflection'], {'singlescat_p1': 0.9, 'g_p1': 0.2}, ['singlescat_p1']),
+    (['kelp_thermal'], {'cml11_p1': 0.15, 'hotspotoff_p1': 20., 'fprime_p1': 0.7},
+     ['cml11_p1', 'hotspotoff_p1', 'fprime_p1']),
+    (['hu'], {'abond_p1': 0.3, 'epsilon_p1': 1.5, 'fgreen_p1': 1.2, 'tcond_p1': 2600., 'kappa_p1': 1.},
+     ['epsilon_p1']),
+])
+def test_fits_recover_phase_curves(tmp_path, kinds, truth, check):
+    truth = dict(TRUTH, **truth)
+    t, y, e = _simulate(kinds, truth)
+    pri = dict(_base(), **_nuisance())
+    for k in kinds:
+        pri.update(MODELS[k])
+    for k in ('b_p1', 'a_p1', 'q1_CH', 'q2_CH', 'teff'):
+        pri[k] = ('fixed', truth[k])
+    if 'hu' in kinds:
+        pri.update(tcond_p1=('fixed', truth['tcond_p1']), kappa_p1=('fixed', truth['kappa_p1']))
+    ds = _quiet(osiris.load, priors=pri, t_lc={'CH': t}, y_lc={'CH': y}, yerr_lc={'CH': e},
+                filters={'CH': _filter()})
+    res = _quiet(ds.fit, nchains=2, nwarmup=500, nsamples=500, progress=False)
+    post = res.posteriors['posterior_samples']
+    for k in check:
+        v = np.asarray(post[k])
+        assert abs(np.median(v) - truth[k]) < 4. * np.std(v) + 1e-12, (k, np.median(v), np.std(v), truth[k])

@@ -7,7 +7,10 @@ laws, ramps, non-linear functions and supersampling of a fit
 * per planet (``b_p<n>`` or ``r1_p<n>`` priors, in the order of the priors):
   a transit (limb-darkening priors name the dataset), an eclipse (an ``fp``
   prior applies), or both, with juliet's Cowan & Agol or sinusoidal phase
-  curve; or a planet map (pixel priors ``pix<k>_p<n>`` and ``maps``: eclipse
+  curve, and the physical phase curves of juliet and kelp (Lambertian,
+  kelp reflection and thermal emission) and of Hu et al. (2015)
+  (:mod:`.phasecurves`; switched on by their priors,
+  :data:`~osiris.priors.PHASE_CURVE_MODELS`), which add up; or a planet map (pixel priors ``pix<k>_p<n>`` and ``maps``: eclipse
   mapping, :mod:`.emap`), added to the star as ``transit + F_planet`` (no
   juliet equivalent); planets add up as ``M = 1 + sum(planet - 1)``;
 * dilution and flux offset: ``(M D + 1 - D) / (1 + D mflux)``;
@@ -34,9 +37,8 @@ conventions) and the ``rv_slope`` / ``rv_quad`` trends. ``light_travel_delay``
 (with ``stellar_radius``) places eclipses and phase curves at the times
 delayed by the light travel across the orbit, as juliet does.
 
-juliet models that osiris does not have (TTVs, catwoman, Lambertian and kelp
-phase curves, global models, GPs and linear models on RVs) raise
-``NotImplementedError``.
+juliet models that osiris does not have (catwoman transits, global models)
+raise ``NotImplementedError``.
 
 Ported from jstark ``fitting/jaxfit/model.py`` (commit 4b13bd2).
 """
@@ -48,9 +50,10 @@ import jax
 import jax.numpy as jnp
 
 from . import gp as _gp, orbit, planet
+from . import phasecurves as _pcm
 from ..distributions import PriorSet
-from ..priors import (DEFAULT_NUISANCE, MissingPriorError, _gp_defaults, _ramp_defaults, _rv_defaults,
-                      prior_centre)
+from ..priors import (DEFAULT_NUISANCE, PHASE_CURVE_MODELS, THERMAL_MODELS, MissingPriorError,
+                      _gp_defaults, _ramp_defaults, _rv_defaults, prior_centre)
 from .systematics import ramp_terms
 
 #: width of the soft positivity wall of maps with ``positive='grid'`` (stellar-flux units)
@@ -62,9 +65,7 @@ _LOG2PI = np.log(2. * np.pi)
 # variance of padded points in GP likelihoods of batched fits (relative flux^2): they decouple
 _PAD_VARIANCE = 1e20
 _UNSUPPORTED = (('p1', 'catwoman transits'),
-                ('p2', 'catwoman transits'), ('phi', 'catwoman transits'),
-                ('aglambert', 'Lambertian phase curves'), ('singlescat', 'kelp phase curves'),
-                ('cml11', 'kelp phase curves'), ('agkelp', 'kelp phase curves'))
+                ('p2', 'catwoman transits'), ('phi', 'catwoman transits'))
 
 
 def _extra_function(f):
@@ -146,6 +147,9 @@ class JaxModel:
     extra_loglikelihood : function or dict or None
         ``f(parameters) -> scalar`` (``jax.numpy``) added to the log-likelihood, or
         juliet's ``{'loglikelihood': f}``.
+    filters : dict or None
+        ``{dataset: (wavelength in metres, transmission)}``: the filters of datasets
+        with a thermal phase curve (kelp's or Hu et al.'s).
     strict : bool
         Raise :class:`~osiris.priors.MissingPriorError` for missing priors (default).
         ``False`` records them in ``missing`` and ``problems`` instead (the model
@@ -155,7 +159,7 @@ class JaxModel:
     def __init__(self, data, priors, ld_laws='quadratic', non_linear=None,
                  supersample=None, aliases=None, pl=0., pu=1., ecclim=1., light_travel_delay=False,
                  stellar_radius=None, rvs=None, ta=None, maps=None, extra_loglikelihood=None,
-                 strict=True):
+                 filters=None, strict=True):
         self.light_travel_delay = bool(light_travel_delay)
         if self.light_travel_delay and stellar_radius is None:
             raise ValueError('light_travel_delay needs stellar_radius (R*/Rsun), as in juliet.')
@@ -173,6 +177,9 @@ class JaxModel:
         self.non_linear = dict(non_linear or {})
         self.supersample = dict(supersample or {})
         self.extra_loglikelihood = _extra_function(extra_loglikelihood)
+        self.filters = {k: (np.asarray(w, float), np.asarray(r, float)) for k, (w, r) in (filters or {}).items()}
+        self._bands = {}
+        self._warned_eccentric = False
         self._check_supported()
         self.ttv = self._ttv_setup()
         self.planets = self._planet_numbering()
@@ -201,14 +208,15 @@ class JaxModel:
     def from_fit(cls, fit, data=None, **options):
         """The model of a prepared dataset (:class:`osiris.load`, or any object with the
         attributes ``data``, ``priors``, ``non_linear``, ``supersample``, ``aliases``,
-        ``rvs``, ``planet_maps`` and the method ``_ld_string``). ``options``: model options
+        ``rvs``, ``planet_maps``, ``filters`` and the method ``_ld_string``). ``options``: model options
         such as ``pl``, ``pu``, ``ecclim``; ``data`` replaces ``fit.data``."""
         nl = {n: dict(function=v['function'], multiplicative=v['multiplicative'])
               for n, v in fit.non_linear.items()}
         return cls(fit.data if data is None else data, fit.priors, ld_laws=fit._ld_string(),
                    non_linear=nl, supersample=fit.supersample, aliases=fit.aliases,
                    rvs=getattr(fit, 'rvs', None), maps=getattr(fit, 'planet_maps', None),
-                   extra_loglikelihood=getattr(fit, 'extra_loglikelihood', None), **options)
+                   extra_loglikelihood=getattr(fit, 'extra_loglikelihood', None),
+                   filters=getattr(fit, 'filters', None), **options)
 
     def _need(self, name, why, suggestion=None):
         """Record ``name`` as missing (with a suggested prior) unless it has a prior."""
@@ -407,18 +415,34 @@ class JaxModel:
         law_given = law_given or 'quadratic'
         transit = any(k[:2] in ('q1', 'u1', 'c1') and inst in k.split('_') for k in P)
 
-        def applies(prefix):
-            return any(k[:len(prefix)] == prefix and (inst in k.split('_') or len(k.split('_')) == 2)
+        def applies(head):
+            return any(k.split('_')[0] == head and (inst in k.split('_') or len(k.split('_')) == 2)
                        for k in P)
 
-        eclipse = applies('fp')
+        physical = [kind for kind, (key, _, _) in PHASE_CURVE_MODELS.items() if applies(key)]
+        eclipse = applies('fp') or bool(physical)
         sine, ca = applies('phaseoffset'), applies('C1')
         has_map = {tag for tag, em in self.maps.items() if _planet_suffix(P, em.first_param, inst, tag) is not None}
         if has_map and (eclipse or sine or ca):
             raise ValueError(f'Dataset {inst}: a planet map (map priors) and fp / phase-curve priors; '
                              'the map is the eclipse and phase-curve model, give one or the other.')
         cfg = dict(transit=transit and not eclipse, eclipse=eclipse and not transit,
-                   traneclipse=transit and eclipse, sine=sine, ca=ca, map=bool(has_map))
+                   traneclipse=transit and eclipse, sine=sine, ca=ca, map=bool(has_map), pc=physical,
+                   band=None)
+        if physical and not transit:
+            self.problems.append(
+                f'Dataset {inst}: {[PHASE_CURVE_MODELS[k][2] for k in physical]} but no limb-darkening '
+                f'prior names {inst}: phase curves are computed only with a transit model (as in juliet); '
+                f'add q1/q2 for {inst} (fixed values are fine if the transit is not covered).')
+        if any(k in THERMAL_MODELS for k in physical):
+            if inst in self.filters:
+                cfg['band'] = self._band(inst)
+            else:
+                self.problems.append(
+                    f'Dataset {inst}: the {[PHASE_CURVE_MODELS[k][2] for k in physical if k in THERMAL_MODELS]} '
+                    f'needs the transmission of its filter: load(..., filters={{"{inst}": '
+                    '(wavelength_in_metres, transmission)}).')
+            self._need('teff', 'stellar effective temperature (K), for the thermal phase curve')
         law, par, ld_names = self._limb_darkening(inst, law_given, self._single)
         cfg.update(law=law, ldpar=par, ld=ld_names)
         for k in ld_names:
@@ -445,10 +469,30 @@ class JaxModel:
                 pp['a'] = 'rho' if 'rho' in P else f'a_{tag}'
                 self._need(pp['a'], f'scaled semi-major axis of {tag} (or one stellar density rho)')
                 if cfg['eclipse'] or cfg['traneclipse']:
+                    comps = self._phase_curve_config(inst, tag, cfg, pp)
+                    kinds = [c['kind'] for c in comps]
+                    if 'hu' in kinds and len(kinds) > 1:
+                        # Hu et al.'s model already has reflection (with clouds when tcond is
+                        # given) and thermal emission: another physical model counts one twice
+                        hu = comps[kinds.index('hu')]['names']['abond']
+                        others = {PHASE_CURVE_MODELS[k][2]: comps[kinds.index(k)]['names'][PHASE_CURVE_MODELS[k][0]]
+                                  for k in kinds if k != 'hu'}
+                        self.problems.append(
+                            f'Dataset {inst}: {hu} (Hu et al. (2015) phase curve) with '
+                            + ', '.join(f'{v} ({k})' for k, v in others.items())
+                            + f' for {tag}: Hu et al.\'s model already includes the reflected light '
+                            '(a band of clouds with tcond and kappa) and the thermal emission, so they '
+                            'would be counted twice. Use one of them.')
                     sf = _planet_suffix(P, 'fp', inst, tag)
-                    pp['fp'] = f'fp_{tag}{sf}' if sf is not None else f'fp_{tag}'
-                    if sf is None:
-                        self._need(pp['fp'], f'eclipse depth of {tag} in {inst} (or fp_{tag}_{inst})')
+                    if not comps or cfg['sine'] or cfg['ca']:
+                        pp['fp'] = f'fp_{tag}{sf}' if sf is not None else f'fp_{tag}'
+                        if sf is None:
+                            self._need(pp['fp'], f'eclipse depth of {tag} in {inst} (or fp_{tag}_{inst})')
+                    elif sf is not None:
+                        self.problems.append(
+                            f'Dataset {inst}: fp_{tag}{sf} is not used: the eclipse depth of the '
+                            f'{[PHASE_CURVE_MODELS[c["kind"]][2] for c in comps]} follows from its parameters '
+                            '(remove the fp prior, or add a sinusoidal or Cowan & Agol term, which use it).')
                     pp['t_secondary'] = f't_secondary_{tag}'
                     if not self.light_travel_delay:
                         sug = None
@@ -467,6 +511,7 @@ class JaxModel:
                         so = _planet_suffix(P, 'phaseoffset', inst, tag)
                         pp['phaseoffset'] = f'phaseoffset_{tag}{so or ""}'
                         self._need(pp['phaseoffset'], f'sinusoidal phase curve of {tag} in {inst}')
+                    pp['pc'] = comps
                 if tag in has_map:
                     em = self.maps[tag]
                     sf = _planet_suffix(P, em.first_param, inst, tag)
@@ -500,6 +545,56 @@ class JaxModel:
         cfg['supersample'] = self.supersample.get(inst)
         self._gp_config(inst, cfg, d)
         return cfg
+
+    def _band(self, inst):
+        """Band-integrated Planck table of the filter of ``inst`` (built once)."""
+        if inst not in self._bands:
+            w, r = self.filters[inst]
+            self._bands[inst] = _pcm.band_planck_table(w, r)
+        return self._bands[inst]
+
+    def _phase_curve_config(self, inst, tag, cfg, pp):
+        """The physical phase curves of planet ``tag`` in dataset ``inst``: a list of
+        ``{'kind', 'names'}`` (``names``: parameter -> prior name, all with the suffix of
+        the model's first parameter, as juliet looks them up)."""
+        P = self.priors
+        out = []
+        if not cfg['traneclipse']:
+            return out
+        for kind in cfg['pc']:
+            key, params, what = PHASE_CURVE_MODELS[kind]
+            sf = _planet_suffix(P, key, inst, tag)
+            if sf is None:
+                continue
+            params = list(params)
+            if kind == 'kelp_inhomogeneous' and any(f'{x}prime_{tag}{sf}' in P for x in ('x1', 'x2')):
+                params = [q + 'prime' if q in ('x1', 'x2') else q for q in params]
+            if kind == 'hu' and any(f'{q}_{tag}{sf}' in P for q in ('tcond', 'kappa')):
+                params += ['tcond', 'kappa']
+            names = {q: f'{q}_{tag}{sf}' for q in params}
+            for q, k in names.items():
+                self._need(k, f'{what} of {tag} in {inst}')
+            if kind in THERMAL_MODELS:
+                names['teff'] = 'teff'
+            out.append(dict(kind=kind, names=names))
+            if kind != 'lambert' and not self._warned_eccentric and self._eccentric(pp['ecc']):
+                import warnings
+                warnings.warn(f'{what} of {tag}: kelp\'s and Hu et al.\'s phase curves assume a circular '
+                              'orbit seen edge-on (as in juliet); with an eccentric orbit their phase '
+                              'angle is the circular one, from the times of transit and eclipse.')
+                self._warned_eccentric = True
+        return out
+
+    def _eccentric(self, ecc):
+        """False if the eccentricity priors fix a circular orbit."""
+        kind, n1, n2 = ecc
+        names = [n1] if kind == 'ecc' else [n1, n2]
+        for k in names:
+            p = self.priors.get(k)
+            if p is None or str(p['distribution']).lower() != 'fixed' or float(
+                    np.atleast_1d(p['hyperparameters'])[0]) != 0.:
+                return True
+        return False
 
     def _theta_config(self, inst, X):
         """Names of the linear-model coefficients of an instrument: one ``theta<i>`` per
@@ -746,7 +841,7 @@ class JaxModel:
                     continue
                 te = t                            # times of the eclipse model (and phase curves)
                 if cfg['eclipse'] or cfg['traneclipse']:
-                    fp = pv[pp['fp']]
+                    fp = pv[pp['fp']] if 'fp' in pp else None
                     tte = tt
                     if self.light_travel_delay:
                         # juliet: t_secondary from t0 (batman), eclipse at the delayed times
@@ -765,19 +860,120 @@ class JaxModel:
                 elif cfg['eclipse']:
                     lc = 1. + fp * vis
                 else:
-                    if cfg['sine'] or cfg['ca']:
-                        pc = jnp.zeros_like(t)
-                        if cfg['sine']:
-                            pc = pc + planet.sine_phase_curve(te, t0e, P, fp, pv[pp['phaseoffset']])
-                        if cfg['ca']:
-                            C1, D1, C2, D2 = (0. if k is None else pv[k] for k in pp['ca'])
-                            pc = pc + planet.cowan_agol(te, tsec, P, fp, C1, D1, C2, D2)
+                    if cfg['sine'] or cfg['ca'] or pp['pc']:
+                        pc, ok = self._phase_curve(pv, pp, te, t0e, tsec, P, a, cosi, ecc, wr, p, fp,
+                                                   cfg['band'])
+                        valid = valid & ok
                         lc = tr * (1. + pc * vis)
                     else:
                         lc = tr * (1. + fp * vis - fp)
                 M = M + lc - 1.
                 lcs.append(lc)
         return (M, valid, lcs) if parts else (M, valid)
+
+    def _phase_curve(self, pv, pp, te, t0e, tsec, P, a, cosi, ecc, wr, p, fp, band):
+        """``(flux, valid)``: the sum of the phase curves of planet ``pp`` (relative to the
+        star, before the eclipse) at the times ``te`` (delayed with ``light_travel_delay``);
+        ``t0e``: the time of transit of the eclipse model (from ``t_secondary``, as batman
+        sets it), ``tsec``: the eclipse time. ``valid``: False for parameters a model
+        does not allow."""
+        out = jnp.zeros_like(te)
+        valid = jnp.asarray(True)
+        alpha = None
+        if 'phaseoffset' in pp:
+            out = out + planet.sine_phase_curve(te, t0e, P, fp, pv[pp['phaseoffset']])
+        if 'ca' in pp:
+            C1, D1, C2, D2 = (0. if k is None else pv[k] for k in pp['ca'])
+            out = out + planet.cowan_agol(te, tsec, P, fp, C1, D1, C2, D2)
+        for c in pp.get('pc', ()):
+            kind, n = c['kind'], {q: pv[k] for q, k in c['names'].items()}
+            if kind == 'lambert':
+                _, f = orbit.sky_separation(te, t0e, P, a, cosi, ecc, wr, secondary=True)
+                wf = wr + f
+                dist = (1. + ecc * jnp.cos(f)) / (1. - ecc ** 2)
+                out = out + _pcm.lambertian(jnp.sin(wf), jnp.cos(wf), cosi, dist, a, jnp.abs(p), n['aglambert'])
+                continue
+            if alpha is None:
+                alpha = _pcm.phase_angle(te, t0e, P)
+            f, ok, _ = self._circular_phase_curve(kind, n, alpha, a, p, band)
+            out, valid = out + f, valid & ok
+        return out, valid
+
+    @staticmethod
+    def _xi(n, which):
+        """Longitude (radians) of kelp's ``x1``/``x2`` (degrees) or ``x1prime``/``x2prime``."""
+        if which + 'prime' in n:
+            return jnp.arcsin(jnp.clip(n[which + 'prime'], -1., 1.))
+        return jnp.radians(n[which])
+
+    def _circular_phase_curve(self, kind, n, alpha, a, p, band):
+        """``(flux at phase angles alpha, valid, derived)`` of a kelp or Hu et al. model with
+        parameter values ``n``; ``alpha=None``: only ``valid`` and ``derived`` (a dict of
+        derived quantities of the model)."""
+        pa2 = (jnp.abs(p) / a) ** 2
+        flux, valid, der = None, jnp.asarray(True), {}
+        if kind == 'kelp_reflection':
+            om, g = n['singlescat'], n['g']
+            valid = (om >= 0.) & (om < 1.) & (jnp.abs(g) < 1.)
+            psi0, ag = _pcm.homogeneous_reflection(jnp.zeros(1), om, g)
+            if alpha is not None:
+                flux = ag * _pcm.homogeneous_reflection(alpha, om, g)[0] * pa2
+            else:
+                q = _pcm.integral_phase(lambda x: _pcm.homogeneous_reflection(x, om, g)[0])
+                der = dict(Ag=ag, q=q, Ab=ag * q)
+        elif kind == 'kelp_inhomogeneous':
+            x1, x2 = self._xi(n, 'x1'), self._xi(n, 'x2')
+            args = (n['w0'], n['wp'], x1, x2, n['agkelp'])
+            psi, g, valid = _pcm.inhomogeneous_reflection(jnp.zeros(1) if alpha is None else alpha, *args)
+            valid = valid & (n['w0'] >= 0.) & (n['wp'] >= 0.)
+            if alpha is not None:
+                flux = n['agkelp'] * psi * pa2
+            else:
+                q = _pcm.integral_phase(lambda x: _pcm.inhomogeneous_reflection(x, *args)[0])
+                der = dict(g=g, q=q, Ab=n['agkelp'] * q)
+        elif kind == 'kelp_thermal':
+            if alpha is not None:
+                Fg = _pcm.kelp_thermal_grid(jnp.radians(n['hotspotoff']), n['wdrag'], n['alpha'], n['cml11'],
+                                            n['teff'], a, jnp.abs(p), n['fprime'], band)
+                flux = _pcm.periodic_interp(Fg, alpha)
+        elif kind == 'hu':
+            ab, eps = n['abond'], n['epsilon']
+            valid = (ab >= 0.) & (ab < 1.) & (n['fgreen'] > 0.)
+            prof = _pcm.hu_profile(eps)
+            r0, r1, xi1, xi2 = ab, 0. * ab, jnp.zeros(()), jnp.zeros(())
+            if 'tcond' in n:
+                T0 = n['teff'] / jnp.sqrt(a) * (1. - jnp.clip(ab, 0., 1.)) ** 0.25
+                xi1, xi2 = _pcm.hu_boundaries(prof, T0, n['tcond'])
+                qp = _pcm.hu_phase_integral(xi1, xi2)
+                r0 = ab / (1. + 2. / 3. * n['kappa'] * qp)
+                r1 = n['kappa'] * r0
+                valid = valid & (n['kappa'] >= 0.) & (r0 + r1 <= 1.)
+            if alpha is not None:
+                Fg = _pcm.hu_thermal_grid(prof, jnp.clip(ab, 0., 1.), n['fgreen'], n['teff'], a,
+                                          jnp.abs(p), band)
+                flux = _pcm.periodic_interp(Fg, alpha) + self._hu_reflected(alpha, r0, r1, xi1, xi2, pa2)
+            else:
+                ag = 2. / 3. * (r0 + r1 * _pcm.hu_reflection_phase(jnp.zeros(()), xi1, xi2))
+                der = dict(Ag=ag)
+                if 'tcond' in n:            # the clouds' band and reflectivities
+                    der.update(r0=r0, r1=r1, xi1=jnp.degrees(xi1), xi2=jnp.degrees(xi2))
+        elif kind == 'hu_reflection':
+            r0, r1 = n['refl0'], n['refl1']
+            xi1, xi2 = jnp.radians(n['xi1']), jnp.radians(n['xi2'])
+            valid = (r0 >= 0.) & (r1 >= 0.) & (r0 + r1 <= 1.) & (xi1 <= xi2)
+            if alpha is not None:
+                flux = self._hu_reflected(alpha, r0, r1, xi1, xi2, pa2)
+            else:
+                qp = _pcm.hu_phase_integral(xi1, xi2)
+                ag = 2. / 3. * (r0 + r1 * _pcm.hu_reflection_phase(jnp.zeros(()), xi1, xi2))
+                der = dict(Ag=ag, Ab=r0 + 2. / 3. * r1 * qp)
+        return flux, valid, der
+
+    @staticmethod
+    def _hu_reflected(alpha, r0, r1, xi1, xi2, pa2):
+        """Hu et al. (2015) Eq. (3): ``(2/3) (Rp/a)^2 [r0 Phi_L(alpha) + r1 Phi'(alpha)]``."""
+        lam = _pcm.lambert_phase_function(jnp.abs(jnp.sin(alpha)), jnp.cos(alpha))
+        return 2. / 3. * pa2 * (r0 * lam + r1 * _pcm.hu_reflection_phase(alpha, xi1, xi2))
 
     def _map_penalty(self, pv):
         """Soft positivity of maps with ``positive='grid'``: ``-1/2 sum (v / 1 ppm)^2`` over the
@@ -854,6 +1050,64 @@ class JaxModel:
             tt = t[:, None] + off[None, :]
         out = self._planet(pv, inst, t, tt, parts=parts)
         return (out[0], out[2]) if parts else out[0]
+
+    def phase_curve_planets(self, inst):
+        """Tags of the planets of dataset ``inst`` that have a phase curve (sinusoidal, Cowan
+        & Agol or physical)."""
+        return [pp['tag'] for pp in self.config[inst]['planets']
+                if 'phaseoffset' in pp or 'ca' in pp or pp.get('pc')]
+
+    def _phase_curve_planet(self, inst, planet):
+        pp = next((q for q in self.config[inst]['planets'] if q['tag'] == planet), None)
+        if pp is None or planet not in self.phase_curve_planets(inst):
+            raise KeyError(f'Dataset {inst} has no phase curve of {planet}.')
+        return pp
+
+    def _eclipse_frame(self, pv, pp):
+        """Orbit of planet ``pp`` as its eclipse and phase-curve models use it:
+        ``(P, a, p, cosi, ecc, w_rad, t_secondary, t0e)``."""
+        P, t0, a, b, p, ecc, w = self._geometry(pv, pp)
+        wr = jnp.radians(w)
+        cosi = jnp.clip((b / a) * (1. + ecc * jnp.sin(wr)) / (1. - ecc ** 2), -1., 1.)
+        if self.light_travel_delay:
+            return P, a, p, cosi, ecc, wr, orbit.t_secondary_from_t0(t0, P, ecc, wr), t0
+        tsec = pv[pp['t_secondary']]
+        return P, a, p, cosi, ecc, wr, tsec, orbit.t0_from_t_secondary(tsec, P, ecc, wr)
+
+    def planet_phase_curve(self, pv, inst, planet, phase):
+        """Flux of the planet ``planet`` relative to the star in dataset ``inst`` (the sum of
+        its phase curves, without the eclipse) at the orbital ``phase`` from the eclipse
+        (``t = t_secondary + phase P``; 0 at the eclipse, +-0.5 at the transit)."""
+        pp = self._phase_curve_planet(inst, planet)
+        P, a, p, cosi, ecc, wr, tsec, t0e = self._eclipse_frame(pv, pp)
+        fp = pv[pp['fp']] if 'fp' in pp else None
+        te = tsec + jnp.asarray(phase, float) * P
+        return self._phase_curve(pv, pp, te, t0e, tsec, P, a, cosi, ecc, wr, p, fp,
+                                 self.config[inst]['band'])[0]
+
+    def phase_curve_parameters(self, pv, inst, planet):
+        """Derived quantities of the kelp and Hu et al. phase curves of ``planet`` in
+        ``inst``: ``{'<model>_<quantity>': value}``: kelp's homogeneous reflection
+        (``kelp_Ag``, ``kelp_q``, ``kelp_Ab``: geometric albedo, integral phase function and
+        spherical albedo), its inhomogeneous reflection (``kelpinh_g``, ``kelpinh_q``,
+        ``kelpinh_Ab``), Hu et al.'s model (``hu_r0``, ``hu_r1``: reflectivities, ``hu_xi1``,
+        ``hu_xi2``: the low-reflectivity band, degrees, with ``tcond``; ``hu_Ag``) and Hu et al.'s
+        reflection (``hurefl_Ag``, ``hurefl_Ab``); Lambertian (``lambert_Ab = 3/2 A_g``)."""
+        pp = self._phase_curve_planet(inst, planet)
+        P, a, p, *_ = self._eclipse_frame(pv, pp)
+        prefix = dict(lambert='lambert', kelp_reflection='kelp', kelp_inhomogeneous='kelpinh', hu='hu',
+                      hu_reflection='hurefl')
+        out = {}
+        for c in pp.get('pc', ()):
+            n = {q: pv[k] for q, k in c['names'].items()}
+            if c['kind'] == 'lambert':
+                out['lambert_Ab'] = 1.5 * n['aglambert']
+                continue
+            if c['kind'] == 'kelp_thermal':
+                continue
+            der = self._circular_phase_curve(c['kind'], n, None, a, p, self.config[inst]['band'])[2]
+            out.update({f'{prefix[c["kind"]]}_{k}': v for k, v in der.items()})
+        return out
 
     def dilute(self, pv, inst, M):
         """Dilution and flux offset of a dataset applied to the planet model ``M``."""

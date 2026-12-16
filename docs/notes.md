@@ -870,3 +870,153 @@ that NUTS and NSS suffice for now).
   moves), options, a fit through the front end (files, reload, summary,
   `lnZ_smc`), (slow) against NSS on the transit with cheaper settings, (slow)
   checkpoint resume with the same draws.
+
+### 3.12 Physical phase curves: Lambertian, kelp, Hu et al. (2015) (2026-12-16)
+
+The user asked for the Lambertian phase curve (Deline et al. 2022, as juliet),
+Hu et al. (2015)'s semi-analytical model and kelp's phase curves (ported: kelp
+does not run with current JAX). Decisions, agreed with the user from a plan:
+
+1. Hu et al. in full: the asymmetric reflection with free band boundaries
+   (`hu_reflection`), and the thermal photosphere of Cowan & Agol (2011) with
+   optional cloud boundaries tied to the temperature map (`hu`).
+2. kelp's inhomogeneous model is normalised by its maximum over a fixed dense
+   phase grid (kelp: over the data's phases).
+3. Thermal integrals by Gauss-Legendre quadrature over the visible hemisphere,
+   validated against kelp at high resolution.
+4. As juliet: the Lambertian uses the true anomaly and inclination, the kelp
+   and Hu models the circular phase angle; a warning for kelp or Hu with a
+   free or non-zero eccentricity.
+5. The stellar temperature is a prior, `teff`.
+6. No `nknots` interpolation option.
+
+Code:
+
+- `osiris/models/phasecurves.py` (new): the functions. kelp's code is BSD-3
+  (Brett M. Morris), its licence in `licenses/KELP_LICENSE.rst`; the module
+  header credits it.
+  - `lambertian`, `lambert_phase_function` (atan2 form, smooth at full phase).
+  - `homogeneous_reflection` (Heng, Morris & Kitzmann 2021): kelp's Sobolev
+    terms rewritten as `Psi_S = 1 + sin^2 x R`, `Psi_C = -1 + 5/3 cos^2 x -
+    sin^4 x R`, `R = log tan(x/2) / cos x`, `x = |alpha|/2`; towards the transit
+    `R = -2 atanh(tan(e/2)) / sin e`, `e = (pi - |alpha|)/2`, which has no
+    cancellation (kelp's `Psi_0` loses 3e-7 of the value within 0.01 rad of the
+    transit).
+  - `inhomogeneous_reflection`: kelp's six branches, with the second made strict
+    (`alpha + h < h`; kelp counts alpha = 0 in two branches, a jump of 0.058 of
+    the unnormalised flux there), phi sanitised per branch for finite
+    gradients, the flux extrapolated as `d^2` within 0.01 rad of the transit
+    (kelp's 1/cos(alpha/2) cancellation), normalised by the maximum over 1440
+    phases refined by a parabola (the band's kinks limit that to ~1e-6
+    relative). Invalid (zero likelihood): no `g` for `A_g` (e.g. `A_g < 0.05`
+    for w0 = 0.3, wp = 0.5), `x1 > x2`, `w0 + wp > 1`.
+  - `band_planck_table`/`band_planck`: the band-integrated Planck function on a
+    log-T grid (1 K to 1e5 K, 4096 points, logsumexp), cubic Hermite in ln T;
+    5e-11 from direct integration; built once per instrument at model setup
+    (enters the batch key).
+  - `kelp_thermal_grid`: kelp's Hermite temperature map on 512 phases, 32 x 20
+    Gauss-Legendre nodes (observer longitude with weight cos u, latitude with
+    cos^2), then `periodic_interp` (Hermite with FFT derivatives; 1e-9 for
+    curves like these). Against kelp's own grid: 1.2e-3 of the peak at juliet's
+    75 x 5, 4e-5 at 400 x 40, 1.6e-6 at 1600 x 100; doubling our nodes changes
+    < 1e-7. About 1 ms per value + gradient.
+  - Hu et al.: `hu_profile(eps)` (the periodic solution of dP/dxi =
+    (max(cos xi, 0) - P^4)/eps) interpolated from a table over log10 eps in
+    [-3, 4] (281 rows x 1024 longitudes; implicit trapezoid + Newton on the
+    periodicity, built once in 0.9 s under `ensure_compile_time_eval`), with
+    the limits blended in (< 1e-3: max(cos, 0)^1/4, > 1e4: pi^-1/4) and the
+    mirror for eps < 0. Within 5e-6 of scipy Radau. `hu_reflection_phase` (Eq.
+    A.1-A.8, closed form), `hu_phase_integral` (q' by Gauss-Legendre between
+    kinks; 3/2 for an empty band), `hu_boundaries` (the dayside crossings of
+    `T0 P(xi) = tcond`), `hu_thermal_grid`.
+  - Hu et al. equations used: Eq. 3 (reflection), 4-7 (thermal), 10-11 and
+    A.9-A.10 (`r0 = A_B / (1 + 2/3 kappa q')`, `r1 = kappa r0`, so the Bond
+    albedo stays the parameter). **My reading, to confirm with the user:** the
+    cloud boundaries use `T0 P(xi)` without the greenhouse factor `f`. Draws
+    with `r0 + r1 > 1` are rejected.
+- `priors.py`: `PHASE_CURVE_MODELS` (key prior and parameters of each model),
+  `THERMAL_MODELS`; the names reserved; `model_report` and
+  `check_phase_curves` know the models.
+- `models/model.py`: the components per planet and dataset (`pp['pc']`), summed
+  with the sinusoidal and Cowan & Agol terms and multiplied by the visible
+  fraction: `transit x (1 + F x vis)` (juliet: the same, `vis = (eclipse -
+  1)/fp` with a 100 ppm placeholder `fp`). `fp_` is needed only with a
+  sinusoidal or Cowan & Agol term, otherwise refused as unused.
+  `planet_phase_curve`, `phase_curve_parameters` (albedos, q, ...).
+  **Bug fixed on the way:** `applies('fp')` matched `fprime` as a prefix (an
+  `fprime` prior switched on an eclipse); prior names are now matched on their
+  first word (also in the corner plot).
+- `load(filters={inst: (wavelength_m, transmission)})`: checked (metres: an
+  error for microns), in the fingerprint and `inputs.npz`, back with
+  `fit.load`. juliet's `kelp_filt_wav`, `stellar_teff`, `kelp_ntheta`, ...
+  options of `fit` raise a `TypeError` naming the replacement.
+- `fit.phase_curve_samples`, summary rows `fday/fnight/fmax/fmin/pcamp_
+  {tag}_{inst}_ppm`, `pcoffset/pcoffmin_..._deg` and each model's quantities;
+  `utils.curve_quantities` (shared with the Cowan & Agol rows, which now use
+  1440 phases and parabola-refined extrema).
+
+Signs (checked numerically): alpha < 0 before the eclipse, when the eastern
+hemisphere faces the observer; `pcoffset` > 0 = maximum before the eclipse.
+Hu's eps > 0 puts the hot spot east (+20 deg at eps = 1) and the maximum
+before the eclipse; a dark band at xi > 0 moves the maximum after it. kelp, as
+juliet calls it (`xi = 2 pi (phase - 1/2)`, phase from the transit), has the
+opposite sign: `hotspotoff = +25` gives the maximum ~23 deg *after* the eclipse,
+and a bright band at x > 0 brightens the curve after it. kelp's docs state no
+direction. Kept as juliet for compatibility; documented in the guide.
+
+Found in juliet and kelp (not changed there):
+
+- juliet's Lambertian takes the true anomaly from batman's `m[1]`, which with
+  supersampling has the supersampled length (n x factor), so the model fails
+  to broadcast; osiris evaluates all phase curves at the central times.
+- juliet's own kelp test passes the filter wavelength in microns (kelp wants
+  metres).
+- kelp: float32 constants; `reflected_phase_curve` is NaN at alpha = 0 and
+  +-pi; the inhomogeneous model sorts phases with NumPy (not traceable),
+  normalises over the given phases (NaN at full phase poisons the maximum)
+  and double-counts alpha = 0.
+
+Tests (`tests/test_phasecurves.py`; kelp's code in `tests/_kelp_ref.py`, a copy
+of `kelp/jax/jax.py` at 0b17e73 with float64 constants):
+
+- homogeneous reflection vs kelp: 1e-9 relative away from the transit, 1e-8 of
+  the peak everywhere; A_g to 1e-14; finite gradients at 0 and pi.
+- inhomogeneous (before normalisation) vs kelp: 1e-12 away from the transit,
+  1e-8 of the peak everywhere; normalised vs kelp's maximum over 200000 phases:
+  1e-5; smooth at alpha = 0, d^2 at the transit, finite gradients.
+- band Planck, periodic interpolation, kelp thermal vs kelp's grid (75 x 5
+  between 3e-4 and 3e-3; 900 x 90 within 1e-5) and node convergence; Hu
+  profile vs scipy (eps in 1e-3 ... 5e3, both signs), reflection vs quadrature
+  (3e-16), q' = 3/2, boundaries, gradients; Lambert sphere vs a disk
+  integral.
+- every model through `load`: the light curve out of transit and eclipse is
+  `1 + F` (the functions at the circular phase angle), 1 in totality, finite
+  gradients also at the exact centres.
+- prior rules (missing names, `teff`, `filters`, `fp` unused, no limb
+  darkening, x1prime, the fprime regression, the eccentric warning), the
+  fingerprint and batch key of filters, a short fit with the summary rows and
+  `fit.load`.
+- reference (juliet 2.2.10, `jax` branch, with `_kelp_ref` patched in): the
+  Lambertian (eccentric orbit; per instrument, with a sinusoidal term), kelp
+  homogeneous reflection (alone, with Cowan & Agol, with light-travel delay):
+  the light curves agree to 2.4e-8.
+- slow: fits recover simulated Lambertian, kelp reflection, kelp thermal and Hu
+  phase curves.
+- (Asked by the user after the first version.) `hu` together with another
+  physical model for the same planet and instrument (`hu_reflection`,
+  Lambertian, kelp reflection or kelp thermal) is refused at `load`: Hu et
+  al.'s model already has its reflection (with the cloud band derived from
+  `tcond`, `kappa`) and its thermal emission. Different instruments may have
+  different models. Test `test_hu_is_not_combined_with_other_physical_models`.
+- `examples/09_physical_phase_curves.py` (7 min on the M-series CPU): an
+  optical (0.4-1.1 micron) phase curve made with Lambertian A_g = 0.25 + kelp
+  thermal (C11 = 0.2, hotspotoff = 25, f' = 0.75; T_eff 6800 K, a = 3.2),
+  60 ppm per 2 min, 1.2 orbits. Fit with that model: A_g 0.23 +- 0.05,
+  hotspotoff 23.9 +- 2.7, C11 0.208 +- 0.012. With f' free as well, A_g, f'
+  and the offset mixed slowly (ESS ~ 26 for 2 x 500 draws, 12 min): A_g and
+  the dayside temperature are nearly degenerate in one optical band, so the
+  example fixes f'. Hu et al. on the same data: epsilon = -2.2 +- 0.14
+  (westward, as kelp's positive offset), A_B 0.71, BIC 9.7 worse than the
+  true model. The gradient of a kelp thermal model costs ~4.6 ms (1150
+  points; the 512 x 32 x 20 band-Planck evaluations dominate, independent of
+  the number of points).

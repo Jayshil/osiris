@@ -15,6 +15,7 @@ Run them from this folder, e.g. `python 01_transit.py`. Times on a laptop CPU
 | [`06_eclipse_map.py`](06_eclipse_map.py) | an eigenmap fit of a hot spot, positive maps, BIC selection | 1.5 min |
 | [`07_samplers_evidence.py`](07_samplers_evidence.py) | NUTS and nested sampling, ln Z by both, BIC | 30 s |
 | [`08_ttvs_and_your_own_functions.py`](08_ttvs_and_your_own_functions.py) | TTVs, an extra log-likelihood term, an RV non-linear function | 1 min |
+| [`09_physical_phase_curves.py`](09_physical_phase_curves.py) | an optical phase curve: Lambertian reflection + kelp thermal emission, against Hu et al. (2015); a bandpass, BIC | 7 min |
 
 The [user guide](../docs/guide/README.md) explains each of them. A second run
 of a script loads its saved fits instead of sampling again; delete

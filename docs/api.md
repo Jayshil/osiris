@@ -5,7 +5,7 @@ See the [user guide](guide/README.md) for how the pieces fit together.
 
 ## Inputs
 
-### `osiris.load(priors=None, input_folder=None, t_lc=None, y_lc=None, yerr_lc=None, t_rv=None, y_rv=None, yerr_rv=None, GP_regressors_lc=None, linear_regressors_lc=None, GP_regressors_rv=None, linear_regressors_rv=None, out_folder=None, lcfilename=None, rvfilename=None, GPlceparamfile=None, GPrveparamfile=None, LMlceparamfile=None, LMrveparamfile=None, ld_laws='quadratic', priorfile=None, lc_instrument_supersamp=None, lc_n_supersamp=None, lc_exptime_supersamp=None, verbose=False, non_linear_functions=None, groups=None, planet_map=None, standardise_lm=False, extra_loglikelihood=None, **kwargs)`
+### `osiris.load(priors=None, input_folder=None, t_lc=None, y_lc=None, yerr_lc=None, t_rv=None, y_rv=None, yerr_rv=None, GP_regressors_lc=None, linear_regressors_lc=None, GP_regressors_rv=None, linear_regressors_rv=None, out_folder=None, lcfilename=None, rvfilename=None, GPlceparamfile=None, GPrveparamfile=None, LMlceparamfile=None, LMrveparamfile=None, ld_laws='quadratic', priorfile=None, lc_instrument_supersamp=None, lc_n_supersamp=None, lc_exptime_supersamp=None, verbose=False, non_linear_functions=None, groups=None, planet_map=None, standardise_lm=False, extra_loglikelihood=None, filters=None, **kwargs)`
 
 ```text
 Data, regressors, priors and model settings of a fit (``juliet.load``).
@@ -72,6 +72,11 @@ extra_loglikelihood : function or dict
     A term added to the log-likelihood: ``f(parameters)`` returning a scalar,
     written with ``jax.numpy`` (``parameters``: the dict of all parameter values),
     or juliet's ``{'loglikelihood': f}``. :meth:`osiris.fit.load` needs it again.
+filters : dict
+    ``{instrument: (wavelength, transmission)}``, wavelengths in metres (as kelp
+    and juliet): the filter of every light curve with a thermal phase curve (kelp's
+    ``cml11`` or Hu et al.'s ``abond`` priors); its band-integrated Planck function
+    gives the planet's and the star's flux. Groups work.
 ```
 
 #### `load.fit(sampler='blackjax-nuts', overwrite=False, **options)`
@@ -270,7 +275,10 @@ from ``rho``, the inclination, eccentricity and omega from other
 parametrisations, and for a Cowan & Agol phase curve the nightside
 flux, maximum, minimum and peak-to-peak amplitude (ppm) and the phase
 offsets of the maximum and minimum (degrees, positive = eastward;
-:meth:`phase_curve`). Saved to ``<out_folder>/summary.ecsv``.
+:meth:`phase_curve`); for the physical phase curves the same per planet
+and instrument, with the dayside flux and the quantities of each model
+(albedos, phase integrals, ...; :meth:`phase_curve_samples`). Saved to
+``<out_folder>/summary.ecsv``.
 ```
 
 #### `fit.phase_curve(suffix='_p1')`
@@ -279,6 +287,20 @@ offsets of the maximum and minimum (degrees, positive = eastward;
 Posterior samples of the Cowan & Agol phase-curve quantities
 (:func:`osiris.utils.phase_curve_quantities`) for the priors ``C1<suffix>`` ...
 (``'_p1'`` or ``'_p1_MIRI'``), or None if the fit has no such phase curve.
+```
+
+#### `fit.phase_curve_samples(planet='p1', instrument=None, nsamples=4000, ngrid=720)`
+
+```text
+Posterior of the phase curve of ``planet`` in the light curve ``instrument`` (its
+only one with a phase curve if None), for any model (sinusoidal, Cowan & Agol,
+Lambertian, kelp, Hu et al., and their sums): a dict of arrays with
+``phase`` (orbital phase from the eclipse, :func:`osiris.utils.phase_grid`), ``flux``
+(``(ngrid, n)`` planet flux relative to the star, without the eclipse), the
+quantities of :func:`osiris.utils.curve_quantities` (``fday``, ``fnight``, ``fmax``,
+``fmin``, ``amp``, ``offset``, ``offset_min``) and the derived quantities of the
+physical models (:meth:`osiris.models.JaxModel.phase_curve_parameters`), for
+``nsamples`` draws (all if None).
 ```
 
 #### `fit.planet_map(planet='p1', instrument=None, nsamples=2000, step=2.0)`
@@ -902,6 +924,128 @@ The eclipse-mapping signal around every eclipse of a light curve
 axes.
 ```
 
+## Phase curves
+
+### `osiris.models.phasecurves.phase_angle(t, t0, per)`
+
+```text
+Phase angle of a circular, edge-on orbit, as kelp and juliet compute it:
+``2 pi phase - pi`` with ``phase = ((t - t0) mod P) / P`` (``t0``: the time of
+transit). 0 at the eclipse, negative before it.
+```
+
+### `osiris.models.phasecurves.lambertian(sin_wf, cos_wf, cosi, dist, a, p, ag)`
+
+```text
+Lambertian reflection of juliet (``aglambert``; Deline et al. 2022):
+``A_g (Rp / r)^2 [sin a + (pi - a) cos a] / pi`` with ``cos a = -sin(w + f) sin i``
+and ``r = a / dist`` (``dist = (1 + e cos f) / (1 - e^2)``); ``sin_wf``, ``cos_wf``:
+sine and cosine of ``omega + f``; ``a`` in stellar radii, ``p = Rp/R*``.
+```
+
+### `osiris.models.phasecurves.homogeneous_reflection(alpha, omega, g)`
+
+```text
+Reflection by a homogeneous sphere (kelp ``reflected_phase_curve``): returns
+``(Psi, A_g)``, the normalised phase function (1 at full phase) and the geometric
+albedo of the single-scattering albedo ``omega`` and asymmetry factor ``g``. The
+flux is ``A_g Psi (Rp/a)^2``.
+```
+
+### `osiris.models.phasecurves.inhomogeneous_reflection(alpha, w0, wp, x1, x2, ag)`
+
+```text
+Reflection by a two-region sphere (kelp ``reflected_phase_curve_inhomogeneous``):
+returns ``(Psi, g, valid)``: the phase function normalised to its maximum over the
+orbit (so the flux is ``A_g Psi (Rp/a)^2`` and ``A_g`` is the peak reflectivity), the
+asymmetry factor that gives the geometric albedo ``ag``, and whether the parameters
+are allowed (``g`` exists, ``x1 <= x2``, ``w0 + wp <= 1``).
+```
+
+### `osiris.models.phasecurves.kelp_thermal_grid(hotspot_offset, omega_drag, alpha, c11, teff, a, p, fprime, table)`
+
+```text
+kelp's thermal phase curve (``thermal_phase_curve`` with ``A_B = 0``, as juliet
+calls it) on :data:`PHASE_GRID`: the flux of the planet relative to the star.
+
+The temperature map is ``T = f T_s a^-1/2 (1 + h_11(theta, phi + pi/2 + offset))``
+(``hotspot_offset`` in radians, ``a`` in stellar radii, ``f``: ``fprime``); its band
+flux, weighted by the projected area, is integrated over the visible hemisphere. The
+sub-observer longitude at phase angle ``xi`` is ``-xi``.
+```
+
+### `osiris.models.phasecurves.band_planck_table(wavelength, transmission, tmin=1.0, tmax=100000.0, n=4096)`
+
+```text
+Table of ``ln int B_lambda(T) S(lambda) d lambda`` (the trapezoidal rule over the
+filter's own wavelengths, as kelp integrates it) and its derivative in ``ln T``, on
+``n`` temperatures log-spaced from ``tmin`` to ``tmax`` (K). ``wavelength`` in metres,
+increasing; ``transmission`` >= 0. Returns a tuple of NumPy arrays for
+:func:`band_planck`.
+```
+
+### `osiris.models.phasecurves.hu_profile(eps)`
+
+```text
+Thermal phase function ``P(xi)`` of the Cowan & Agol (2011) rotating photosphere
+(Hu et al. 2015 Eq. 6) on the longitudes ``-pi + 2 pi j / 1024``, for the heat
+redistribution efficiency ``eps`` (any sign: ``eps < 0`` is the mirror image). Cubic
+interpolation in ``log10 |eps|`` of a table from 1e-3 to 1e4; below, linear in
+``|eps|`` towards local equilibrium ``max(cos xi, 0)^1/4``; above, linear in ``1/|eps|``
+towards the uniform ``pi^-1/4``.
+```
+
+### `osiris.models.phasecurves.hu_reflection_phase(alpha, xi1, xi2)`
+
+```text
+Phase function of the extra reflectivity of Hu et al. (2015) Eq. (A.1)-(A.8):
+``(2/pi) int cos(xi) cos(xi + alpha) d xi`` over the visible, lit local longitudes
+``xi`` outside the darker band ``[xi1, xi2]`` (radians). Equal to the Lambert phase
+function when the band is empty.
+```
+
+### `osiris.models.phasecurves.hu_phase_integral(xi1, xi2, nodes=12)`
+
+```text
+``q'(xi1, xi2) = int_{-pi}^{pi} Phi'(alpha) |sin alpha| d alpha`` (Hu et al. 2015
+Eq. A.9; 3/2 for an empty band): Gauss-Legendre on each smooth piece.
+```
+
+### `osiris.models.phasecurves.hu_boundaries(P, T0, tcond)`
+
+```text
+Longitudes ``(xi1, xi2)`` (radians) of the dayside band where ``T0 P(xi) > tcond``
+(Hu et al. 2015 Sect. 3.3: no clouds, or molten surface): the crossings of the
+profile on its grid, linearly interpolated. ``xi1 = xi2`` (no band) where the whole
+dayside is colder; ``(-pi/2, pi/2)`` where it is all hotter.
+```
+
+### `osiris.models.phasecurves.hu_thermal_grid(P, abond, fgreen, teff, a, p, table)`
+
+```text
+Thermal flux of Hu et al. (2015) Eqs. (4), (5), (7) on :data:`PHASE_GRID`:
+``T = f T_s a^-1/2 (1 - A_B)^1/4 cos^1/4(lat) P(xi)`` with ``xi = phi - alpha`` (``P``:
+the profile of :func:`hu_profile`), integrated over the visible hemisphere.
+```
+
+### `osiris.models.phasecurves.periodic_interp(Fg, alpha)`
+
+```text
+Value at ``alpha`` of a periodic function sampled on :data:`PHASE_GRID`: cubic
+Hermite interpolation with the derivatives of its Fourier series (fourth order).
+```
+
+### `osiris.utils.curve_quantities(F)`
+
+```text
+Quantities of phase curves ``F`` (``(ngrid, nsamples)``, relative flux) on
+:func:`phase_grid`: ``fday`` (at the eclipse), ``fnight`` (at the transit), ``fmax``,
+``fmin``, ``amp`` (``fmax - fmin``), ``offset`` (degrees of phase of the maximum
+*before* the eclipse: positive = hot spot or bright region east of the substellar
+point) and ``offset_min`` (of the minimum before the transit), with the extrema
+refined by a parabola through the grid neighbours.
+```
+
 ## Eclipse maps
 
 ### `osiris.maps.EclipseMap(lmax=2, npix=None, grid=None, margin=30.0, order=20, uniform_eclipse=False, positive='pixels', transform='softplus', scale=None)`
@@ -1096,7 +1240,7 @@ of the value. Kept for older scripts; the tuple itself is the same prior.
 
 ## Lower level
 
-### `osiris.models.model.JaxModel(data, priors, ld_laws='quadratic', non_linear=None, supersample=None, aliases=None, pl=0.0, pu=1.0, ecclim=1.0, light_travel_delay=False, stellar_radius=None, rvs=None, ta=None, maps=None, extra_loglikelihood=None, strict=True)`
+### `osiris.models.model.JaxModel(data, priors, ld_laws='quadratic', non_linear=None, supersample=None, aliases=None, pl=0.0, pu=1.0, ecclim=1.0, light_travel_delay=False, stellar_radius=None, rvs=None, ta=None, maps=None, extra_loglikelihood=None, filters=None, strict=True)`
 
 ```text
 Light-curve model and log-likelihood of every dataset of a fit.
@@ -1131,6 +1275,9 @@ maps : dict or None
 extra_loglikelihood : function or dict or None
     ``f(parameters) -> scalar`` (``jax.numpy``) added to the log-likelihood, or
     juliet's ``{'loglikelihood': f}``.
+filters : dict or None
+    ``{dataset: (wavelength in metres, transmission)}``: the filters of datasets
+    with a thermal phase curve (kelp's or Hu et al.'s).
 strict : bool
     Raise :class:`~osiris.priors.MissingPriorError` for missing priors (default).
     ``False`` records them in ``missing`` and ``problems`` instead (the model
@@ -1187,6 +1334,26 @@ number, e <= ecclim). A GP is not included (:meth:`gp_prediction`).
 Planet model of a dataset (before dilution, as ``components(...)['planet']``) at
 any times ``t`` (supersampled as the dataset); ``parts=True``: ``(M, [model of
 each planet])``.
+```
+
+#### `JaxModel.planet_phase_curve(pv, inst, planet, phase)`
+
+```text
+Flux of the planet ``planet`` relative to the star in dataset ``inst`` (the sum of
+its phase curves, without the eclipse) at the orbital ``phase`` from the eclipse
+(``t = t_secondary + phase P``; 0 at the eclipse, +-0.5 at the transit).
+```
+
+#### `JaxModel.phase_curve_parameters(pv, inst, planet)`
+
+```text
+Derived quantities of the kelp and Hu et al. phase curves of ``planet`` in
+``inst``: ``{'<model>_<quantity>': value}``: kelp's homogeneous reflection
+(``kelp_Ag``, ``kelp_q``, ``kelp_Ab``: geometric albedo, integral phase function and
+spherical albedo), its inhomogeneous reflection (``kelpinh_g``, ``kelpinh_q``,
+``kelpinh_Ab``), Hu et al.'s model (``hu_r0``, ``hu_r1``: reflectivities, ``hu_xi1``,
+``hu_xi2``: the low-reflectivity band, degrees, with ``tcond``; ``hu_Ag``) and Hu et al.'s
+reflection (``hurefl_Ag``, ``hurefl_Ab``); Lambertian (``lambert_Ab = 3/2 A_g``).
 ```
 
 #### `JaxModel.geometry(pv, inst, n)`

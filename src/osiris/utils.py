@@ -16,6 +16,7 @@ import astropy.constants as con
 from astropy.stats import mad_std
 
 __all__ = ['t14', 'b_to_inc', 'inc_to_b', 'rho_to_ar', 'cowan_agol', 'phase_curve_quantities',
+           'curve_quantities', 'phase_grid',
            'pipe_mad', 'lcbin', 'rms', 'fake_allan_deviation', 'corner_plot', 'p2p_sigma',
            'red_noise_beta', 'get_quantiles', 'quantile_band', 'get_phases', 'bin_data']
 
@@ -107,7 +108,7 @@ def cowan_agol(omega_t, fp, C1, D1, C2=0., D2=0.):
             + C2 * (np.cos(2. * w) - 1.) + D2 * np.sin(2. * w))
 
 
-def phase_curve_quantities(fp, C1, D1, C2=0., D2=0., ngrid=1441):
+def phase_curve_quantities(fp, C1, D1, C2=0., D2=0., ngrid=1440):
     """Derived quantities of a Cowan & Agol phase curve, per posterior sample.
 
     Returns a dict of arrays (relative flux, degrees):
@@ -123,26 +124,48 @@ def phase_curve_quantities(fp, C1, D1, C2=0., D2=0., ngrid=1441):
       convention.
     """
     fp, C1, D1, C2, D2 = (np.atleast_1d(np.asarray(x, float)) for x in (fp, C1, D1, C2, D2))
-    w = np.linspace(-np.pi, np.pi, ngrid, endpoint=False)
+    w = 2. * np.pi * phase_grid(ngrid)
     F = cowan_agol(w[:, None], fp[None], C1[None], D1[None], C2[None], D2[None])
+    out = curve_quantities(F)
+    out.update(fday=fp + 0. * C1, fnight=fp - 2. * C1)
+    return out
+
+
+def phase_grid(ngrid=1440):
+    """Orbital phases from the eclipse, ``-0.5`` (transit) to ``0.5`` (excluded), with 0 (the
+    eclipse) at index ``ngrid // 2`` (``ngrid`` even)."""
+    return np.arange(ngrid) / ngrid - 0.5
+
+
+def curve_quantities(F):
+    """Quantities of phase curves ``F`` (``(ngrid, nsamples)``, relative flux) on
+    :func:`phase_grid`: ``fday`` (at the eclipse), ``fnight`` (at the transit), ``fmax``,
+    ``fmin``, ``amp`` (``fmax - fmin``), ``offset`` (degrees of phase of the maximum
+    *before* the eclipse: positive = hot spot or bright region east of the substellar
+    point) and ``offset_min`` (of the minimum before the transit), with the extrema
+    refined by a parabola through the grid neighbours."""
+    F = np.asarray(F, float)
+    ngrid = F.shape[0]
+    w = 2. * np.pi * phase_grid(ngrid)
     imax, imin = np.argmax(F, axis=0), np.argmin(F, axis=0)
-    fmax, fmin = F[imax, np.arange(F.shape[1])], F[imin, np.arange(F.shape[1])]
-    # refine the extrema with a parabola through the grid neighbours
+    cols = np.arange(F.shape[1])
+
     def refine(i):
         im, ip = (i - 1) % ngrid, (i + 1) % ngrid
-        cols = np.arange(F.shape[1])
         y0, y1, y2 = F[im, cols], F[i, cols], F[ip, cols]
         den = y0 - 2. * y1 + y2
         d = np.where(den != 0, 0.5 * (y0 - y2) / np.where(den != 0, den, 1.), 0.)
-        return w[i] + d * (w[1] - w[0])
-    wmax, wmin = refine(imax), refine(imin)
+        return w[i] + d * (w[1] - w[0]), y1 - 0.25 * (y0 - y2) * d
+
+    wmax, fmax = refine(imax)
+    wmin, fmin = refine(imin)
     wrap = lambda a: (np.degrees(a) + 180.) % 360. - 180.
     off = -wrap(wmax)
     off_min = -wrap(wmin - np.pi)
     off = np.where(off <= -180., off + 360., off)
     off_min = np.where(off_min <= -180., off_min + 360., off_min)
-    return dict(fday=fp + 0. * C1, fnight=fp - 2. * C1, fmax=fmax, fmin=fmin,
-                amp=fmax - fmin, offset=off, offset_min=off_min)
+    return dict(fday=F[ngrid // 2], fnight=F[0], fmax=fmax, fmin=fmin, amp=fmax - fmin,
+                offset=off, offset_min=off_min)
 
 
 def pipe_mad(x, axis=0):

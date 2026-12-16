@@ -15,7 +15,8 @@ a laptop.
 2. [Radial velocities](02_radial_velocities.md)
 3. [Joint transit and RV fits](03_joint_fits.md)
 4. [Gaussian processes](04_gps.md)
-5. [Eclipses and phase curves](05_eclipses_phase_curves.md)
+5. [Eclipses and phase curves](05_eclipses_phase_curves.md): sinusoidal, Cowan & Agol,
+   Lambertian, kelp and Hu et al. (2015) phase curves
 6. [Eclipse maps](06_eclipse_maps.md)
 7. [Samplers and the evidence](07_samplers_evidence.md)
 8. [Checkpoints and output folders](08_checkpoints.md)

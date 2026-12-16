@@ -50,6 +50,16 @@ _JULIET_OPTIONS = ('nthreads', 'use_dynesty', 'dynamic', 'dynesty_bound', 'dynes
                    'bound', 'sample', 'use_ultranest', 'pool', 'maxiter', 'maxcall', 'n_effective',
                    'use_stop', 'dlogz_init', 'nlive_init', 'nlive_batch', 'maxbatch',
                    'flat_posterior', 'nested_sampler')
+# juliet.fit options of its kelp phase curves, and what replaces them
+_JULIET_KELP = {
+    'kelp_filt_wav': "load(filters={instrument: (wavelength_m, transmission)})",
+    'kelp_filt_trans': "load(filters={instrument: (wavelength_m, transmission)})",
+    'stellar_teff': "a prior on 'teff'",
+    'kelp_ntheta': 'nothing: the thermal integral is a fixed Gauss-Legendre quadrature',
+    'kelp_nphi': 'nothing: the thermal integral is a fixed Gauss-Legendre quadrature',
+    'kelp_refl_interpolation_knots': 'nothing: the models are evaluated on a fixed phase grid',
+    'kelp_thm_interpolation_knots': 'nothing: the models are evaluated on a fixed phase grid',
+}
 
 
 def osiris_files(folder):
@@ -108,6 +118,10 @@ class fit(MapFit):
         if juliet:
             raise TypeError(f'{juliet}: juliet sampler options, not used by osiris ({name} takes '
                             f'{sorted(check_run(name, {})[1])}).')
+        kelp = sorted(k for k in options if k in _JULIET_KELP)
+        if kelp:
+            raise TypeError('; '.join(f'{k} is a juliet option; osiris takes {_JULIET_KELP[k]}' for k in kelp)
+                            + '.')
         if name == 'blackjax-nss' and 'n_live_points' in options:      # juliet's name
             options.setdefault('nlive', options.pop('n_live_points'))
         model_opts = {k: options.pop(k) for k in MODEL_OPTIONS if k in options}
@@ -170,6 +184,8 @@ class fit(MapFit):
                 if v.get(k) is not None:
                     arrays[f'rv:{n}__{k}'] = np.asarray(v[k])
             arrays[f'rv:{n}__index'] = ds.index_rv[n]
+        for n, (w, r) in getattr(ds, 'filters', {}).items():
+            arrays[f'filter:{n}__wavelength'], arrays[f'filter:{n}__transmission'] = w, r
         np.savez(os.path.join(self.out_folder, 'inputs.npz'), **arrays)
         pri = {k: dict(distribution=p['distribution'],
                        hyperparameters=np.asarray(p['hyperparameters'], float).tolist())
@@ -324,10 +340,13 @@ class fit(MapFit):
         ds.data = {n: {} for n in ds.inames_lc}
         ds.rvs = {n: {} for n in ds.inames_rv}
         ds.index_lc, ds.index_rv = {}, {}
+        filters = {}
         with np.load(os.path.join(folder, 'inputs.npz')) as z:
             for k in z.files:
                 n, q = k.split('__', 1)
-                if n.startswith('rv:'):
+                if n.startswith('filter:'):
+                    filters.setdefault(n[7:], {})[q] = z[k]
+                elif n.startswith('rv:'):
                     if q == 'index':
                         ds.index_rv[n[3:]] = z[k]
                     else:
@@ -336,6 +355,7 @@ class fit(MapFit):
                     ds.index_lc[n] = z[k]
                 else:
                     ds.data[n][q] = z[k]
+        ds.filters = {n: (v['wavelength'], v['transmission']) for n, v in filters.items()}
         ds.non_linear = {n: dict(function=f, multiplicative=stored[n]['multiplicative'],
                                  regressor=None if stored[n].get('regressor') == 'time'
                                  else (ds.data.get(n) or ds.rvs[n])['N'])
@@ -419,7 +439,10 @@ class fit(MapFit):
         parametrisations, and for a Cowan & Agol phase curve the nightside
         flux, maximum, minimum and peak-to-peak amplitude (ppm) and the phase
         offsets of the maximum and minimum (degrees, positive = eastward;
-        :meth:`phase_curve`). Saved to ``<out_folder>/summary.ecsv``.
+        :meth:`phase_curve`); for the physical phase curves the same per planet
+        and instrument, with the dayside flux and the quantities of each model
+        (albedos, phase integrals, ...; :meth:`phase_curve_samples`). Saved to
+        ``<out_folder>/summary.ecsv``.
         """
         from astropy.table import Table
         post = self.posteriors['posterior_samples']
@@ -500,10 +523,37 @@ class fit(MapFit):
         vals = [np.broadcast_to(v, (n,)) if np.size(v) in (1, n) else v[:n] for v in vals]
         return phase_curve_quantities(*vals)
 
+    def phase_curve_samples(self, planet='p1', instrument=None, nsamples=4000, ngrid=720):
+        """Posterior of the phase curve of ``planet`` in the light curve ``instrument`` (its
+        only one with a phase curve if None), for any model (sinusoidal, Cowan & Agol,
+        Lambertian, kelp, Hu et al., and their sums): a dict of arrays with
+        ``phase`` (orbital phase from the eclipse, :func:`osiris.utils.phase_grid`), ``flux``
+        (``(ngrid, n)`` planet flux relative to the star, without the eclipse), the
+        quantities of :func:`osiris.utils.curve_quantities` (``fday``, ``fnight``, ``fmax``,
+        ``fmin``, ``amp``, ``offset``, ``offset_min``) and the derived quantities of the
+        physical models (:meth:`osiris.models.JaxModel.phase_curve_parameters`), for
+        ``nsamples`` draws (all if None)."""
+        from .utils import curve_quantities
+        names = [n for n in self.model.names if planet in self.model.phase_curve_planets(n)]
+        if instrument is None:
+            if len(names) != 1:
+                raise ValueError(f'{planet} has phase curves in {names}: give instrument=.')
+            instrument = names[0]
+        if instrument not in names:
+            raise ValueError(f'No phase curve of {planet} in {instrument!r} (phase curves: {names}).')
+        phase, F, der = self.evaluator.phase_curve(instrument, planet, nsamples, ngrid)
+        out = curve_quantities(F)
+        out.update(der, phase=phase, flux=F)
+        return out
+
     def _phase_curve_rows(self, q):
         rows = []
         names = set(self.posteriors['posterior_samples']) | set(self.priors)
+        physical = {(pp['tag'], n) for n in self.model.names for pp in self.model.config[n]['planets']
+                    if pp.get('pc')}
         for sfx in sorted({k[len('C1'):] for k in names if k.split('_')[0] == 'C1'}):
+            if tuple(sfx.split('_')[1:]) in physical:
+                continue                       # reported with the physical model's rows
             pc = self.phase_curve(sfx)
             if pc is None or np.size(pc['fnight']) < 2:
                 continue
@@ -511,6 +561,17 @@ class fit(MapFit):
                 rows.append((f'{label}{sfx}_ppm', *q(pc[k] * 1e6), 'derived'))
             rows.append((f'pcoffset{sfx}_deg', *q(pc['offset']), 'derived'))
             rows.append((f'pcoffmin{sfx}_deg', *q(pc['offset_min']), 'derived'))
+        for tag, n in sorted(physical, key=lambda x: (self.model.names.index(x[1]), x[0])):
+            pc = self.phase_curve_samples(tag, n)
+            sfx = f'_{tag}_{n}'
+            for k, label in (('fday', 'fday'), ('fnight', 'fnight'), ('fmax', 'fmax'), ('fmin', 'fmin'),
+                             ('amp', 'pcamp')):
+                rows.append((f'{label}{sfx}_ppm', *q(pc[k] * 1e6), 'derived'))
+            rows.append((f'pcoffset{sfx}_deg', *q(pc['offset']), 'derived'))
+            rows.append((f'pcoffmin{sfx}_deg', *q(pc['offset_min']), 'derived'))
+            for k in sorted(self.model.phase_curve_parameters(
+                    self.evaluator.median_params(), n, tag)):
+                rows.append((f'{k}{sfx}' + ('_deg' if k.startswith('hu_xi') else ''), *q(pc[k]), 'derived'))
         return rows
 
     def planet_map(self, planet='p1', instrument=None, nsamples=2000, step=2.):

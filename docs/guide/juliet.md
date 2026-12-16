@@ -35,14 +35,19 @@ results = dataset.fit(sampler='blackjax-nuts')     # or 'blackjax-nss' for ln Z
 | reloading | `juliet.fit` on the folder | `osiris.fit.load(folder)` |
 | functions of your own | NumPy | `jax.numpy` |
 | `starting_point`, `matern_eps`, `george_hodlr` | options | not taken (`TypeError` explains) |
+| kelp filters, stellar temperature | `kelp_filt_wav`, `kelp_filt_trans`, `stellar_teff` options of `fit` | `filters=` of `load` (metres), a `teff` prior |
+| kelp thermal integral | kelp's grid, `kelp_ntheta`, `kelp_nphi` (75 x 5: 1e-3 of the peak) | Gauss-Legendre quadrature (1e-7), no options |
+| kelp inhomogeneous normalisation | maximum over the data's phases | maximum over the orbit |
+| kelp interpolation knots | `kelp_*_interpolation_knots` | not taken (the model is evaluated on a fixed phase grid) |
+| `fp_` with a physical phase curve alone | optional, unused | refused as unused: the model gives the eclipse depth |
+| Lambertian with supersampling | fails (batman's true anomaly has the supersampled length) | at the central times, as the other phase curves |
 
 ## Not available
 
 - One GP over the combined residuals of all instruments (`GP_..._lc`,
   `GP_..._rv`): give each instrument its own GP, with hyperparameters shared
   by naming several instruments.
-- catwoman transits (`p1_`, `p2_`, `phi_`), Lambertian and kelp phase curves:
-  a `NotImplementedError`.
+- catwoman transits (`p1_`, `p2_`, `phi_`): a `NotImplementedError`.
 - dynesty-specific results (`results.posteriors['dynesty_output']`, ...).
 
 ## What is new

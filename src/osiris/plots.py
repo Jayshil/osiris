@@ -671,7 +671,7 @@ class Plots(object):
                 posteriors.append(post_samps[i])
                 titles.append(par[0])
                 labels.append('_'.join(par[0:2]) + '_et al.' if len(par) > 2 else i)
-            elif i[0:2] == 'fp' or i[0:4] == 'C1_p' or i[0:2] in ('C2', 'D1', 'D2'):
+            elif par[0] in ('fp', 'C1', 'C2', 'D1', 'D2'):
                 posteriors.append(post_samps[i] * 1e6)
                 titles.append(par[0])
                 labels.append('_'.join(par[0:3]) + '_et al. [ppm]' if len(par) > 3 else i + ' [ppm]')
