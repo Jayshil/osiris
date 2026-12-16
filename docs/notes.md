@@ -292,3 +292,520 @@ wrapper `NonLinear` moved there). Moving them onto `osiris.load` is Phase 2
 recovery 223 s, RV 30 s, against dynesty 32 s), one at a time.
 
 Phase 1 is done.
+
+### 3.3 Phase 2: juliet parity through the front end (2026-12-15)
+
+Every model in `tests/test_models.py` is now built by `osiris.load(...)`
+and `dataset.model(**options)`; `JaxModel.from_fit` and the stand-in are no
+longer used there. juliet's side is built by the new test module
+`tests/_juliet_ref.py` (`juliet_dataset`, `juliet_model`, `juliet_values`)
+from the osiris dataset itself: the rows osiris keeps, in its order (sorted
+by a 1D GP regressor), the expanded group priors, the same laws,
+supersampling and model options. juliet's differences are bridged only in
+that module:
+
+- phase curves: osiris counts a missing `C2`/`D2` as 0, juliet needs the
+  priors, so they are added fixed at 0 for juliet (and their values in each
+  draw passed to `generate`);
+- ramps: juliet has none, so an instrument's ramp goes into its juliet
+  non-linear function (`NonLinear`: ramp times the osiris function, with the
+  group aliases).
+
+Test inputs (`_load` in `test_models.py`): the same synthetic white light
+as jstark's tests (channels summed, normalised by the median), regressors
+by name (`time` = centred times, `dy`, `ds`), linear regressors standardised
+with `standardise_lm=True` (jstark's standardisation). Ramp priors are given
+explicitly (`_ramp_priors`, the suggested values; D9). The nuisance priors
+(`mflux`, `sigma_w`, `mdilution`, `theta`) and, where no GP prior is given,
+the GP priors are filled from `MissingPriorError.suggested`; all other
+priors are explicit. Check of the port: for the groups + non-linear +
+two-term ramp case, the old and new inputs are identical (data, regressors,
+ramp times, priors) and so are the log-likelihoods (difference 0.0).
+
+The numbers and tolerances of the jstark tests are kept. Coverage against
+juliet (model to 1e-7 relative flux, 1e-5 for the non-polynomial laws, where
+juliet's batman step is the limit and batman with `max_err=0.01` is checked
+to 3e-7; variances to rounding; log-likelihood within the bound the model
+difference explains):
+
+- two visits, linear regressors per instrument, a ramp;
+- `rho`, eccentric orbits, quadratic/squareroot/power-2 laws per instrument;
+- eclipses with `secosomega`, supersampling;
+- transit + eclipse + phase curves (C1/D1/C2, `phaseoffset`), supersampled;
+- eclipse with transit, no phase curve;
+- two planets, `r1`/`r2` with `pl`/`pu`, `ecosomega`, period ordering,
+  priors in any order;
+- non-linear functions (multiplicative on time, additive on two
+  regressors), groups (`sigma_w_G`), shared `p` and limb darkening, two
+  ramp terms;
+- linear (q1 only), logarithmic (u1/u2), nonlinear (c1-c4) laws;
+- new: free dilution (one factor shared by two instruments), quadratic u1/u2
+  shared by two instruments, juliet's limb-darkening string
+  (`'X1-quadratic,X2-quadratic,X3-squareroot'`), a shared `mflux`;
+- all ten juliet GP kernels (celerite and george), SHO-rho and two SHOs
+  against celerite;
+- RVs: transiting and RV-only planet, quadratic trend, two instruments;
+- light-travel delay (e = 0 and 0.3) with phase curves.
+
+Not compared with juliet: the exponential limb-darkening law (batman stops
+its integral short of the limb; checked against batman away from it), the
+inclination parametrisation (juliet 2.2.10 has none). TTVs stay in Phase 6
+(the test checks the `NotImplementedError` at `osiris.load`).
+
+`test_emap.py` still uses `_jstark_fit.Fit` (Phase 5); the stand-in now
+imports `NonLinear` from `_juliet_ref`.
+
+**Result:** 106 tests. Quick run: 92 passed in 4 min 42 s. Slow model tests:
+9 passed in 6 min 11 s. `test_emap.py`: 30 passed. pyflakes clean (apart from
+the intentional `import osiris` lines).
+
+Phase 2 is done.
+
+### 3.4 Phase 3: RV systematics and shared GP kernels (2026-12-15)
+
+**Model.** RV instruments now take linear models and GPs, through the same
+code as light curves:
+
+- `osiris.load` accepts `linear_regressors_rv` and `GP_regressors_rv` (and
+  juliet's `LMrveparamfile` / `GPrveparamfile`, `LM_rv_regressors.txt` /
+  `GP_rv_regressors.txt` in an `input_folder`). Rows with non-finite values
+  are left out and an instrument is sorted by a 1D GP regressor, as for light
+  curves (one helper, `load._rows`, does both); `standardise_lm` applies to
+  both. The files are written by `save`, the arrays go into `inputs.npz`,
+  `fit.json` records them, and the fingerprint includes them.
+- `JaxModel.rv_inst_config[inst]`: `mu`, `sigma_w`, `theta` (juliet's
+  `theta<i>_<inst>`, names shared by several instruments allowed,
+  `_theta_config` shared with light curves), `gp`, `gp_params`, `gp_scale`.
+  `rv_components` returns `model` (offset + trend + Keplerians + linear),
+  `linear`, `variance` (`err^2 + sigma_w^2`, on the GP diagonal as in
+  juliet), `valid`; the likelihood uses the GP where there is one.
+  `instrument_config(inst)` serves light-curve datasets and RV instruments;
+  `_gp`, `gp_prediction`, `gp_predict` and `relabel` work for both.
+- juliet's `sigma_factor`: the george kernels' `sigma` is multiplied by 1e-6
+  for light curves (ppm) and by 1 for RVs (`gp.build_kernel(...,
+  sigma_factor)`); the celerite kernels have none.
+- Missing RV GP priors get Matern suggestions with an amplitude in the units
+  of the RVs (`_gp_defaults(..., amp=)`); GP priors without a regressor raise
+  (`GP_regressors_rv`).
+- osiris extension: `mu_` and `sigma_w_` of RVs may also be named after several
+  instruments (juliet needs one per instrument); per-instrument names work as
+  in juliet.
+- Global GPs (`GP_..._lc`, `GP_..._rv`) still raise `NotImplementedError`
+  (out of scope); now tested.
+
+**Results.** `results.rv.evaluate` takes `LMregressors` and `GPregressors` at
+new times, returns `lm` and `gp` components, and fills
+`results.rv.model[inst]['deterministic'/'GP']` (shared code with
+`results.lc`). `rv_residuals` subtracts the full model (with the GP, sorted in
+time, `gp` column); `rv_noise` uses the instrument's `mu`/`sigma_w` names.
+
+**Shared hyperparameters (8.2).** No new model code was needed: a `GP_`
+prior naming several instruments is one parameter of each instrument's own GP;
+groups shorten the names. Documented in the README until the user guide
+(Phase 8).
+
+**juliet findings (2.2.10).**
+
+- juliet's Matern kernels use celerite's eps = 0.01 approximation. Over RV
+  time spans (timescales of many points) it costs up to 1.5e-3 of lnL and
+  6e-3 std(r) in the GP prediction (light curves: 1e-4). osiris's Matern is
+  exact (dense check to 1e-13), so the RV reference test compares the Matern
+  kernels with the exact covariance (celerite's SHO is exact) and checks
+  juliet's distance separately.
+- With several draws, `evaluate_model(..., return_components=True)` returns
+  the RV `lm` component of every draw instead of its median.
+- `evaluate_model(t=...)` with an RV linear model fails (its `LM` array keeps
+  the size of the data), so new-time RV evaluation is checked for
+  consistency with the evaluation at the data.
+
+**Tests.**
+
+- `test_rv_linear_and_gp_kernels_against_juliet` (reference, all ten juliet
+  kernels): two RV instruments, linear models with a coefficient shared by
+  both, a GP on one (2D input for `SEKernel`), 30 prior draws: deterministic
+  model < 1e-8 m/s, variances to rounding, GP lnL 1e-10 relative and
+  predictions 1e-8 std(r) against juliet (george: its exact matrix; Matern:
+  exact covariance), total lnL 1e-10.
+- `test_shared_gp_hyperparameters`: light curves (shared sigma and rho; only
+  rho shared; a group) and RVs (quasi-periodic kernel shared by two
+  instruments; a group): one parameter, and the same lnL as separate GPs
+  with equal values (1e-12).
+- `test_rv_gp_and_linear_evaluate_against_juliet` (reference): `rv.evaluate`
+  with a linear model and a QP GP against juliet's (band, components,
+  deterministic/GP) to 1e-8; new times; residuals and noise table.
+- `test_input_files_round_trip`, `test_load_inputs_and_checks`: RV
+  regressor files, sorting by an unsorted GP regressor, errors.
+- `test_joint_fit_with_shared_rv_activity_gp` (slow): transit + RVs of two
+  instruments with Matern activity (shared sigma and rho, separate
+  realisations): one column per shared hyperparameter, R-hat <= 1.025 with
+  4 x 1000 draws (2 x 400 gave R-hat 1.07 for b, a and the GP pair), truth
+  recovered, reload identical.
+
+**Result:** 119 tests. Quick run: 104 passed in 5 min 13 s. Slow: 15 passed
+in 14 min 10 s (one run; the new joint fit 91 s). pyflakes clean apart from
+the known `jaxtap` import and the intentional `import osiris` lines.
+
+Phase 3 is done.
+
+### 3.5 Phase 4: plots (2026-12-15)
+
+**Module.** `osiris/plots.py`: `Plots(fit, N=1000)`, returned by
+`results.plots(N)`. A port of jstark's `julietPlots` (`fitting/plots.py`,
+4b13bd2) on the evaluator only (no juliet), with the same methods and options:
+`full_model_lc`, `detrend_data`, `detrend_model`, `phase_folded_lc`
+(`highres`, `window`, `pycheops_binning`, `nos_bin_tra`, `nos_bin_pc`,
+`one_plot`, `quantile_models`), `plot_gp`, `compute_gp_model`,
+`plot_fake_allan_deviation`, `plot_corner` (`planet_only`, `param_list`),
+`plot_rv`. Map plots wait for Phase 5; the MapCube plots are left out.
+
+- The models are computed when a plot first needs them (`lc_models`,
+  `models_all_ins`, `rv_models` are lazy dicts) and come from
+  `JaxEvaluator` with its fixed-seed draws, so all plots use the same draws.
+- Kept from jstark: `_bin_data` for windows with few points (now
+  `osiris.utils.bin_data`, equal to juliet's), `_robust_ylim`, the eclipse
+  phase from the fitted `t_secondary` or else the orbit's (light-travel
+  delay), planet-only models without ramps or non-linear functions, and
+  `sigma_w` counted once in the GP plots (in the errors, not in the GP).
+- jstark's open item fixed: the y-limits of the phase-folded panels now
+  include the binned points with their error bars (`_include_ylim`), so a
+  low-S/N eclipse is never cut off.
+- `osiris.utils.lcbin`: a bin with one point has a NaN error instead of
+  `std / sqrt(0)`; this removes the "invalid value encountered in scalar
+  divide" warning of `plot_fake_allan_deviation` (checked with
+  `-W error`). New: `utils.get_phases`, `utils.bin_data` (juliet's).
+- Random draws use a seeded generator, not `np.random.choice`.
+- `save=True` needs the fit's `out_folder` (a clear `ValueError` otherwise).
+
+**RV plots (new).**
+
+- `full_model_rv`: per instrument, data minus the offset with the full model
+  (Keplerians, trend, linear model, GP), its 68% band or random draws, and
+  residuals; errors include the jitter. The model is drawn on a time grid
+  (`results.rv.evaluate(t=..., GPregressors=...)`) when the instrument has
+  no linear model and its GP (if any) is on time; otherwise at the data, as
+  markers with their band (no lines between the points). `highres=True` on
+  an instrument that cannot be drawn on a grid raises.
+- `phase_folded_rv`: one figure per planet, the data with the offsets, trend,
+  linear models, GPs and the other planets subtracted (medians), folded on
+  the planet's orbit, with the planet's Keplerian band (per-draw parameters,
+  as in `plot_rv`), weighted means in `nbin` equal phase bins, residuals.
+- `plot_gp` and `compute_gp_model` take RV instruments: the GP data are the
+  RVs minus the median deterministic model, errors with `sigma_w`, units of
+  the RVs; no binning (sparse data) and error bars always. Light-curve and
+  RV GPs cannot be mixed in one call.
+- `plot_rv` now subtracts the linear models and GPs from the time series.
+- `plot_fake_allan_deviation` is for light curves only; RV instruments raise
+  `ValueError` (decision D13).
+- `JaxEvaluator.rv(..., components=True)` also returns `linear`.
+
+**Tests** (`tests/test_plots.py`; the fits are draws near the truth, no
+sampling; data from batman or from the osiris model itself):
+
+- Every method runs and saves its figure on a transit with a linear model and
+  a Matern GP, eclipses with a ramp, a free dilution, linear models and a GP
+  (jstark's plot test), a transit + eclipse + phase curve, two RV planets on
+  two instruments (a GP on one, a linear model on the other) and a joint
+  transit + RV fit. Checks: the detrended data match the planet-only model
+  (ramp, dilution, linear model and GP removed), the planet-only model is
+  flat out of eclipse (ptp < 1e-12) and not flat in it, the noise curve is
+  finite and raises no warning, binned points inside the y-limits of a
+  low-S/N eclipse, the phase-folded RVs leave one Keplerian (std of the
+  difference to the true one < 3 m/s), the RV GP data equal data minus the
+  median deterministic model, the errors for wrong instruments and planets.
+- `test_plot_arrays_match_juliet_with_the_same_draws` (reference): for the
+  same 40 draws, the full-model samples of the plots equal juliet's
+  `evaluate_model` (< 1e-8), the planet-only samples equal juliet's
+  `evaluate_transit` without dilution, offsets and ramp (< 1e-10), the ramp
+  equals `1 + A exp(-(t - t_min) / tau)` at the medians (1e-12), and the GP
+  prediction of the plots equals celerite's `Matern32Term` (eps 0.01) at the
+  medians with `sigma_w` in the errors (mean 1e-6 std, std 1e-6 relative).
+- `test_gp_fit_and_residuals` now also plots a fit reloaded with `fit.load`.
+
+**juliet finding.** juliet's `evaluate_transit=True` keeps the instrument's
+non-linear function (the ramp of the reference test): the planet-only
+reference is a juliet model without it.
+
+**Result:** 127 tests. Quick run: 112 passed in 5 min 45 s. Slow: 15 passed
+in 14 min 10 s. pyflakes clean on the new files.
+
+Phase 4 is done.
+
+### 3.6 Phase 5: eclipse mapping through the front end (2026-12-16)
+
+**Eigenmaps and positivity in `fit`** (`osiris/mapfit.py`, a mixin of `fit`;
+port of jstark `fit.py` 494-803):
+
+- `EigenMap`s get their basis when the fit starts (`_setup_eigenmaps`), before
+  the model is built: at the map's `reference`, or at the posterior maximum of
+  the same fit with the uniform-eclipse control map, every harmonic free
+  (`eigen_reference`). The basis is stored in `fit.json` (`planet_map` spec)
+  and reused by the same fit (same fingerprint; the fingerprint leaves the
+  basis out); `fit.load` rebuilds the map with it.
+- `select_eigenmap(lmax, ncomp, ...)`: BIC scan over `lmax` and `N`
+  (posterior maximum of each, warm-started; `positive='reject'` uses the soft
+  wall in the optimiser). Defaults to the fit's model options.
+- `positive='reject'` (pixel maps and eigenmaps): after sampling, draws with a
+  negative map anywhere on the 2-degree grid leave the posteriors
+  (`results.keep`; chains and diagnostics keep every draw). The nested-sampling
+  `lnZ` becomes the evidence with the prior restricted to positive maps
+  (`lnZ + ln kept - ln prior_positive`, the uncorrected values in
+  `results.start['positive']`); `model_comparison` does the same for the
+  importance-sampling `lnZ` and refines `ln L_max` on positive maps only.
+  `summary().meta['positive_kept']`. Applied once (`_finish`): a reloaded or
+  resumed fit keeps the stored mask and corrected `lnZ`.
+- `osiris.load` checks the priors of a not-yet-computed eigenmap with a
+  placeholder basis (the priors do not depend on it); `dataset.model()` of
+  such a map still raises the clear "not computed yet" error.
+- The `NotImplementedError` for eigenmaps and `'reject'` is gone.
+
+**Map plots.** `results.plots()` now has `plot_map`, `plot_map_summary`,
+`plot_disk`, `plot_hotspot`, `plot_lon_profile`, `plot_eclipse_signal`
+(wrappers of `osiris.mapplots` with `save=`; one map posterior of `N` draws
+shared by all of them, `Plots.map_posterior`).
+
+**Tests** (`test_emap.py`, now on `osiris.load`; `tests/_jstark_fit.py` deleted):
+
+- The model-level tests build their datasets with `osiris.load` (light curves
+  as `t, y, e`; the suggested nuisance priors added); jstark's
+  `test_front_end_and_errors` is back in full (pixel priors, model kinds,
+  fingerprint, map + fp error, planet tags).
+- `test_map_fit_reload_summary_plots_and_comparison`: dipole pixel map, short
+  NUTS; hot-spot longitude recovered; `fit.load` gives the same summary; every
+  map plot (and `full_model_lc`, `phase_folded_lc`) drawn and saved;
+  `model_comparison` (35 s).
+- `test_eigenmap_fit_reference_reload_and_selection`: automatic reference
+  (b = 0.66 to 1e-9), `positive='reject'` mask, positive map minimum, IS
+  `lnZ` = restricted - ln(prior positive), reload (basis, mask, summary), the
+  same fit again uses the stored basis (`eigen_reference` patched to fail) and
+  loads the results, `select_eigenmap` picks lmax 1 (66 s).
+- `test_reject_nested_sampling_lnz_matches_nuts_importance_sampling` (slow):
+  NSS 6979.91 +- 0.32 (kept 0.688) against NUTS+IS 6979.62 +- 0.02 (kept
+  0.703), prior positive 0.0273 in both (55 s).
+
+**Finding: the NSS lnZ bias of jstark 5.18 shows up here.** With the default
+log-uniform jitter prior LU(0.1, 1e4) ppm, NSS gave 6976.82 against NUTS+IS
+6978.90 (6 sigma; jstark, on normalised data, 1.5 sigma). Without the map
+constraint the same gap (6973.59 +- 0.33 against 6975.63 +- 0.01), so it is
+not the positivity correction. More slice steps or live points move NSS
+towards IS (60 inner steps: 6974.15; 1000 live: 6974.44). With `sigma_w`
+fixed the two agree (no constraint: 6976.69 +- 0.31 against 6976.36;
+'reject': above), so the test fixes the jitter. Still an open item (as in
+jstark): compare NSS with NUTS+IS before trusting an NSS `lnZ` on fits with
+a jitter plateau far below the noise.
+
+Phase 5 is done.
+
+### 3.7 Phase 6: TTVs, `extra_loglikelihood`, RV non-linear functions (2026-12-16)
+
+The user's instruction after Phase 4 ("once it is finished, please also go to
+the next phases") was taken as the go-ahead for Phases 6, 8 and the optional
+Phase 7 (D10), done in that order so Phase 7 is the easiest to drop.
+
+**TTVs (juliet's `dt_` and `T_` priors).**
+
+- `dt_p<i>_<inst>_<n>`: transit `n` of planet `p<i>` in dataset `inst` is at
+  `t0 + n P + dt`. As in juliet, the points within `P/4` of that time get the
+  time `t - dt` (in the order of the priors; the last applies where windows
+  overlap), and the planet's whole model (transit, eclipse, phase curve;
+  supersampled around the shifted times) is computed at the shifted times.
+- `T_p<i>_<inst>_<n>`: the transit time itself. `P_p<i>` and `t0_p<i>` are
+  the least-squares line through all the `T`'s of the planet (every dataset).
+  osiris derives them in `JaxModel.params`, so every part of the model (other
+  light curves, RVs, plots) sees them. juliet uses this formula too, but its
+  `<nT> - <n><T>` cancels at BJD 2.46e6 (2e-10 d); osiris uses the centred
+  form of the same line.
+- `fit.posteriors` adds juliet's derived samples: `T_p<i>_<inst>_<n>` for
+  `dt_` priors, `P_` and `t0_` for `T_` priors. They are also in
+  `posteriors.txt`, `fit.values` and `summary` (kind `derived`).
+- Errors: `dt_` and `T_` for one planet; `T_` priors together with `P_`/`t0_`
+  priors of that planet; fewer than two different transit numbers; a transit
+  number that is not an integer. `NotImplementedError`: TTVs with planet maps,
+  and with `light_travel_delay=True` (juliet overwrites the delayed eclipse
+  times with the TTV times there).
+- Differences from juliet (provisional, for the user's review):
+  - With TTVs of several planets in one dataset, juliet uses the shifted times
+    of the last planet for all of them (one `dummy_time` array); osiris shifts
+    each planet's own times.
+  - juliet needs `P_`/`t0_` priors for datasets without `T_` priors of a
+    `T_`-parametrised planet (and for RVs); osiris uses the derived values and
+    refuses `P_`/`t0_` priors for such a planet.
+
+**`extra_loglikelihood`.** `load(..., extra_loglikelihood=f)`: `f(parameters)`
+(`jax.numpy`, all parameter values, group names included) returns a scalar
+that is added to the log-likelihood; juliet's `{'loglikelihood': f}` is
+accepted. It is checked once at the prior centre (a missing parameter is a
+missing prior; a non-scalar is an error), is part of the fingerprint and the
+record (`fit.json`), and `fit.load` needs it again (a different function only
+warns, as for non-linear functions). juliet adds it in `fit.loglike`, not in
+its model class, so the reference is the NumPy sum.
+
+**Non-linear functions of RV instruments.** juliet 2.2.10 reads them for RVs
+but never applies them; osiris applies them as for light curves: after the
+linear model, additive (default) or multiplicative on the deterministic
+model. The regressor defaults to the times and is saved in `inputs.npz`.
+`results.rv.evaluate` takes `NLregressors` at new times (needed unless the
+regressor is the time) and returns the `function` component; `full_model_rv`
+draws the model at the data when the regressor is not the time; `plot_rv`
+removes the function (divides it out when multiplicative).
+
+**Tests.**
+
+- `test_models.py`: `test_ttvs_dt_against_juliet` and
+  `test_ttvs_transit_times_against_juliet` (two datasets, three transits, one
+  dataset supersampled; juliet's model and lnL at 40 prior draws); the TTV
+  errors in `test_unsupported_features_raise`.
+- `test_extensions.py` (new):
+  - RV non-linear functions against NumPy (additive on an activity regressor,
+    multiplicative in time), the model and lnL;
+  - a fit with an activity term (recovered), `evaluate` at the data and at new
+    times, plots, reload;
+  - `extra_loglikelihood`: lnL = plain lnL + f at prior draws, juliet's dict,
+    errors, a fit pulled by the constraint, reload and fingerprint;
+  - TTV fits of light curves simulated from the osiris model with shifts of
+    +2.9, -4.3 and +1.7 min, for `dt_` and `T_`: transit times recovered
+    (posterior sd < 0.7 min), derived rows, `posteriors.txt`, plots, reload.
+
+**Results.** Quick suite 122 passed (8 min 8 s; one old test still expected
+TTVs to raise, updated). Slow suite: 15 passed, and
+`test_nested_sampling_evidence_against_dynesty` failed once (NSS 1316.77 +-
+0.22 against dynesty 1315.23 +- 0.22) and passed on a rerun: dynesty's
+run-to-run scatter, the known intermittent failure of plan 12.4 (NSS is
+seeded and unchanged).
+
+Also: the check that user functions are traceable (a clear `TypeError` for
+NumPy code) now runs before nested sampling too, and names
+`extra_loglikelihood`.
+
+Phase 6 is done.
+
+### 3.8 Phase 8: docs and examples (2026-12-16)
+
+- `README.md` rewritten: a short example, models, samplers, results, links.
+- User guide, `docs/guide/` (juliet's tutorial order): README (install, shape of
+  a fit), 01 transits, 02 radial velocities, 03 joint fits, 04 GPs, 05 eclipses
+  and phase curves, 06 eclipse maps, 07 samplers and evidence, 08 checkpoints
+  and folders, 09 GPUs and speed, 10 TTVs and functions of your own, and
+  `juliet.md` (differences from juliet, what is not available, what is new).
+- API reference `docs/api.md`, generated from the docstrings by
+  `docs/make_api.py` (rerun it after changing docstrings).
+- `examples/`: eight scripts on synthetic data made with osiris's own model
+  functions (`examples/simulate.py`), each run here and its numbers checked
+  against the simulation (outputs in `examples/output/`, ignored by git):
+
+  | script | result | time |
+  | --- | --- | --- |
+  | 01 transit | p 0.1211 +- 0.0007 (0.12), b 0.384 +- 0.032 (0.35), a 9.43 +- 0.11 (9.5) | 50 s |
+  | 02 RVs | K1 17.96 +- 0.31 (18), e 0.205 +- 0.015 (0.2), slope 0.050 +- 0.006 | 12 s |
+  | 03 joint | rho 1460 +- 130 (1400), K 23.3 +- 0.9 (25) | 3 min (default chains) |
+  | 04 GPs | transit + Matern GP; RV K 10.01 +- 0.32 (10) with a shared GP | 1 min 40 s |
+  | 05 eclipse/phase curve | fp 1524 +- 22 (1500), 760 +- 25 (800), ramp 1.99e-3 (2e-3) | 2 min 20 s |
+  | 06 eigenmap | hot spot 26.4 +- 1.2 deg (25) | 1 min |
+  | 07 evidence | NSS -107.34/-96.37, NUTS+IS -107.40/-96.10 (no trend/trend) | 34 s |
+  | 08 TTVs | shifts +3.4/-4.2/+1.8 min (+3.0/-4.3/+1.7; the first 2.9 sigma: noise, the lnL at the median exceeds the truth's by 4.9 for 12 parameters), activity 3.35 +- 0.23 (3.5) | 1 min |
+
+  Example 8 fixes P and t0: with dt priors and a free ephemeris the dt's are
+  degenerate with t0 and P (low ESS); the guide says to use T priors then.
+- Fixes found by running the examples:
+  - `phase_folded_lc`: the binned points inside the transit set the y-limits of
+    the phase-curve panel (from the Phase 4 `_include_ylim`), squashing the
+    phase curve; the panel now ignores |phase| < 0.1, as its model limits do
+    (test added to `test_phase_curve_plots`).
+  - `plot_gp`: a time regressor is plotted relative to the floor of its first
+    value (the axis showed BJDs with a 1e6 offset).
+  - The GP band of `plot_gp` can be wide when the GP's level is degenerate
+    with `mflux` (example 4): not a bug, explained in the guide.
+- Continuous integration: not set up (the plan says only if the user wants
+  it); a question for the user.
+
+### 3.9 Phase 7: many fits at once (2026-12-16)
+
+Optional (D10); started on the user's "go to the next phases" (§3.7).
+
+- `osiris/batch.py`: ported from jstark `jstark/fitting/jaxfit/batch.py`
+  (4b13bd2). The compiled log density takes `(data, rv_data, hyper, fixed)` as
+  arguments; fits are grouped by `structure(model)`, which adds to jstark's key
+  the RV instruments and their configuration, the RV data shapes, `ta`, the
+  trend, TTVs, softplus scales and functions of your own (by identity).
+  Instruments are padded to the longest with a `mask`.
+- `JaxModel._log_likelihood`: RV instruments now honour `mask` as light curves
+  did (white noise: masked sums; GP: zero residual, variance 1e20 and the
+  constant terms of the padded points taken off).
+- `osiris.fit_many(datasets, sampler, overwrite, batch, nproc, **options)`
+  (`osiris/many.py`): every fit is prepared as `dataset.fit` prepares it (the
+  body of `fit.__init__` is now `_prepare` / sample / `_finish`, so the folder
+  rules, files and reloading are the same); finished fits are loaded; the rest
+  are sampled by `batch.run_batch` (blackjax-nuts) or one after the other
+  (other samplers, exactly as `dataset.fit`). Lists or dicts; a failed fit is
+  returned as its exception with a warning. `nproc > 1`: spawned workers, each
+  with a share of the fits (needs every `out_folder`), results loaded from the
+  folders afterwards.
+- Eigenmap fits batch only when they share one eigenbasis (the basis arrays are
+  part of the structure): give every dataset an `EigenMap` with the same
+  `set_basis(...)`, as jstark's spectroscopic fits did. Each with its own
+  reference fit gets its own basis and its own compiled program (still correct).
+- Decisions taken here (provisional, for the user):
+  - No checkpoints inside a batched run: a fit is saved when its call ends (as
+    jstark). Rerunning loads the saved fits.
+  - A fit's keys come from `seed` and its index in `datasets` (`fold_in`), so
+    its draws do not depend on the other fits: checked bit for bit on a CPU for
+    fits of equal length. Batched draws are not the draws of `dataset.fit` with
+    the same seed (other keys), only the same posterior.
+  - `default_batch`: 32 on a GPU, 1 on a CPU (jstark notes 5.17).
+- `python -m osiris.benchmark`: ported from jstark's `benchmark.py`; tests
+  `gradient`, `fit` (any sampler, NSS included) and `many` (`fit_many` for
+  several batch sizes; jstark's `spectrum`). The juliet dynesty reference run
+  is left out (no juliet import). Quick run on this Mac (CPU): log density +
+  gradient 0.31 ms for 1000 points, 1.1 ms for 10000; a 1000-point fit 33 s;
+  4 fits of 500 points 14 s per fit with batch 1 and 15 s with batch 4
+  (lockstep, as expected on a CPU).
+- Tests (`tests/test_batch.py`):
+  - padding exact (rel 1e-10) for light curves and RVs, white noise and GPs;
+  - jstark's `test_batched_map_bins_match_their_own_models`, ported: three
+    eigenmap fits sharing one basis, one with 40 points fewer near the eclipse
+    (shorter occultation window), log densities equal to 1e-8;
+  - grouping by structure (lengths and prior ranges may differ; prior types
+    and models may not), hyperparameters stacked per fit;
+  - draws of a fit identical alone and with others;
+  - saving, reloading, skipping finished fits, refusing a changed fit in its
+    folder, refusing a shared folder, `evaluate` on a batched fit;
+  - (slow) batched against single fits: an LC of 150 and 260 points and an RV
+    GP fit; medians within 0.25 sd and 16th/84th percentiles within 0.5 sd. The
+    tolerances come from the seed-to-seed scatter of single fits measured here:
+    the 16th percentile of b_p1 ranged 0.195-0.233 over three seeds for single
+    fits and 0.196-0.233 for batched ones (sd 0.10; skewed towards b = 0);
+  - (slow) numpyro-nuts through `fit_many` equals `dataset.fit` exactly;
+    `nproc=2` workers save and the parent loads;
+  - the benchmark's gradient test runs.
+- Docs: guide chapter 9 ("Many fits at once", "Benchmark"), README, API page
+  ("Many fits" section).
+- Suites after Phase 7: quick 131 passed (+1 map batch test run on its own);
+  slow 17 passed, 1 failed: `test_nested_sampling_evidence_against_dynesty`
+  (plan 12.4, intermittent). NSS gave lnZ 1316.77 in both runs here; juliet's
+  dynesty (not seeded) gave 1315.23 in Phase 6 and 1318.09 now, so the scatter
+  is dynesty's, against a tolerance of 4 combined sigma (1.3). (Corrected in
+  3.10: both samplers scatter.)
+
+Phase 7 is done.
+
+### 3.10 After the Phase 7 review (2026-12-16)
+
+The user asked to seed dynesty and to show the GP band without the offset.
+
+- Evidence scatter, measured on the test's light curve (400 live points, five
+  seeds each): osiris NSS mean lnZ 1316.49, run-to-run sd 0.49; juliet's dynesty
+  1316.79, sd 0.59; both state lnZerr 0.22. The samplers agree, and both
+  understate their run-to-run scatter by about 2 (my note in 3.9 that the
+  scatter was dynesty's was wrong). The test now seeds dynesty
+  (`rstate=np.random.default_rng(0)`: 1317.57; NSS seed 0: 1316.77) and passed
+  twice in a row. Guide chapter 7 tells users that lnZerr is too small and
+  differences below about 1 are noise.
+- `plot_gp`: by default (`with_offset=True`) the GP of every draw is shifted by
+  that draw's offset level minus the median (`1 / (1 + D mflux)` for light
+  curves, `mu` for RVs; `JaxEvaluator.offset_levels`), which removes the
+  GP-offset degeneracy from the band. The spread of the draws' GP means is then
+  small (example 4: 8 ppm, against 540 ppm before) and leaves out the GP's own
+  predictive variance (62 ppm there), so by default (`gp_variance=True`) the band
+  adds that variance at the posterior medians (law of total variance): 63 ppm out
+  of transit, wider in transit where the GP trades off with the transit. RVs of
+  example 4: 4.2 -> 0.71 m/s. `with_offset=False, gp_variance=False` is the old
+  band. Test in `test_rv_two_planets_with_gp_plots`.

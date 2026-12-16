@@ -4,35 +4,79 @@ Light-curve and radial-velocity fits in JAX, with a front end that works like
 [juliet](https://github.com/nespinoza/juliet): data as dicts keyed by
 instrument, priors with juliet's parameter names, and `load` / `fit`.
 
-Models: transits (all limb-darkening laws), eclipses, phase curves,
-light-travel delay, supersampling, dilution, several planets, eclipse mapping,
-Keplerian radial velocities, linear models, GPs and your own non-linear
-functions. Samplers: NUTS (blackjax, numpyro) and blackjax nested slice
-sampling (with the evidence).
+```python
+import osiris
+
+priors = {'P_p1': ('normal', [3.21, 0.01]), 't0_p1': ('normal', [2460000.3, 0.01]),
+          'p_p1': ('uniform', [0.05, 0.2]), 'b_p1': ('uniform', [0., 1.]),
+          'a_p1': ('uniform', [3., 20.]), 'ecc_p1': ('fixed', 0.), 'omega_p1': ('fixed', 90.),
+          'q1_TESS': ('uniform', [0., 1.]), 'q2_TESS': ('uniform', [0., 1.])}
+try:
+    dataset = osiris.load(priors=priors, t_lc={'TESS': t}, y_lc={'TESS': f}, yerr_lc={'TESS': e})
+except osiris.MissingPriorError as err:      # every missing prior at once, with suggestions
+    priors.update(err.suggested)
+dataset = osiris.load(priors=priors, t_lc={'TESS': t}, y_lc={'TESS': f}, yerr_lc={'TESS': e},
+                      out_folder='fit')
+results = dataset.fit(sampler='blackjax-nuts')
+
+results.summary()                                    # parameters, derived quantities
+model, up, lo = results.lc.evaluate('TESS', return_err=True)   # juliet's evaluate
+results.plots().full_model_lc()
+```
+
+**Models:** transits (linear, quadratic, square-root, logarithmic,
+exponential, power-2 and non-linear limb darkening), eclipses, sinusoidal and
+Cowan & Agol phase curves, light-travel delay, supersampling, dilution, any
+number of planets, eclipse maps (pixels or eigenmaps, positive maps),
+transit-timing variations, Keplerian radial velocities with trends, linear
+models, exponential ramps, GPs on light curves and RVs (celerite and george
+kernels, exact, with hyperparameters shareable across instruments), and
+functions and likelihood terms of your own.
+
+**Samplers:** NUTS (blackjax, numpyro) in coordinates whitened at the
+posterior maximum, and nested slice sampling (blackjax) for the evidence;
+importance-sampling evidence and BIC from any fit; checkpoints and resume;
+CPUs and GPUs; many fits of one model at once with `osiris.fit_many` (one
+compilation, vmapped on a GPU; e.g. the bins of a spectrum) and a speed
+benchmark (`python -m osiris.benchmark`).
+
+**Results:** juliet's `posteriors` dict and `evaluate`, a summary with derived
+quantities, convergence reports, noise and residual tables, and plots of full
+models, phase-folded light curves and RVs, GPs, noise against bin size, corner
+plots and maps.
 
 Named after HD 209458 b ("Osiris"). This package is not related to the OSIRIS
 instruments on Keck and on the GTC.
 
-**Status:** in development. The models and samplers are ported from the JAX
-back end of [jstark](https://github.com/Jayshil/jstark); the `load` / `fit`
-front end is not written yet.
+## Documentation
 
-## Install (development)
+- [User guide](docs/guide/README.md): transits, radial velocities, joint fits,
+  GPs, eclipses and phase curves, eclipse maps, samplers and evidence,
+  checkpoints, GPUs and many fits at once, TTVs and functions of your own.
+- [Coming from juliet](docs/guide/juliet.md): what is the same and what differs.
+- [Examples](examples/README.md): scripts on synthetic data, a few minutes each.
+- [API reference](docs/api.md) (generated from the docstrings by `python docs/make_api.py`).
+
+## Install
 
 ```bash
 conda create -n osiris python=3.13
 conda activate osiris
-pip install -e ".[test]"
+pip install -e ".[plots]"          # from a clone; [test] adds the reference packages
 ```
 
-The package is `osiris-exo` on PyPI (not released yet); import it as
-`import osiris`.
+For GPUs also `pip install "jax[cuda12]"`. The package will be `osiris-exo` on
+PyPI (not released yet); import it as `import osiris`.
+
+**Status:** in development (0.1.0.dev0). The models and samplers come from the
+JAX back end of [jstark](https://github.com/Jayshil/jstark) and are tested
+against juliet, batman, radvel, celerite, george and dynesty.
 
 ## Tests
 
 ```bash
-pytest                 # quick tests
-pytest -m slow         # sampler runs
+pytest                 # quick tests (about 8 minutes)
+pytest -m slow         # sampler runs (about 15 minutes)
 pytest -m ''           # everything
 ```
 

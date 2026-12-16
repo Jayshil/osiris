@@ -1,0 +1,64 @@
+# 7. Samplers and the evidence
+
+Script: [`examples/07_samplers_evidence.py`](../../examples/07_samplers_evidence.py),
+does an RV model need a linear trend?
+
+## The samplers
+
+| sampler | what | options (defaults) |
+| --- | --- | --- |
+| `'blackjax-nuts'` | No-U-Turn sampler (blackjax) | `nchains` (4), `nwarmup` (1000), `nsamples` (1000 per chain), `seed` (0), `target_accept` (0.9), `max_tree_depth` (10), `dense_mass` (True), `chain_method` (`'vectorized'` or `'sequential'`), `init` (`'map'`, `'prior'` or `{name: value}`), `nstart` (8), `progress`, `checkpoint_every` (600 s) |
+| `'numpyro-nuts'` | the same with numpyro | the same |
+| `'blackjax-nss'` | nested slice sampling (blackjax): posterior and `ln Z` | `nlive` (500; juliet's `n_live_points` works), `num_delete`, `num_inner_steps`, `dlogz` (0.01), `max_steps`, `nsamples`, `seed`, `progress`, `checkpoint_every` |
+
+All of them sample the same prior as juliet's nested samplers, in unconstrained
+coordinates (bounded parameters through a logistic map), so chains never hit a
+prior boundary. juliet's sampler options (`dynesty_*`, `nthreads`, ...) raise a
+`TypeError`.
+
+**NUTS** starts at the posterior maximum (L-BFGS from the prior centre and
+`nstart - 1` prior draws) and samples in coordinates whitened by the Laplace
+approximation there; this makes it fast and robust on correlated transit
+parameters. It does not jump between separated modes: start it in each and
+compare their evidence, or narrow the priors with independent information.
+Check `results.report()`: R-hat near 1, enough effective samples, no (or few)
+divergences.
+
+**Nested slice sampling** explores the whole prior and gives `ln Z`
+(`results.results.lnZ`, `lnZerr`; also in the summary's metadata). It takes
+longer than NUTS.
+
+`lnZerr` underestimates how much `ln Z` changes from run to run: on a test
+light curve, five seeds scattered by 0.49 against a stated 0.22 (juliet's
+dynesty did the same: 0.59 against 0.22). Treat differences in `ln Z` below
+about 1 as noise, or run a few seeds (`seed=`) and compare their spread.
+
+## Model comparison
+
+```python
+mc = results.model_comparison()      # any fit
+mc['bic'], mc['aic'], mc['lnl_max']  # ln L_max refined with L-BFGS
+mc['lnZ_is'], mc['is_lnZerr']        # ln Z by importance sampling of the posterior draws
+mc['is_pareto_k']                    # > 0.7: the IS estimate is unreliable
+mc['lnZ_nss']                        # for a blackjax-nss fit
+```
+
+Importance sampling uses a Student-t fit to the NUTS draws as its proposal. It
+is accurate for unimodal posteriors and flags banana shapes through Pareto k,
+but it cannot see modes the chains missed. Nested sampling has the opposite
+weakness: it can underestimate `ln Z` when the likelihood has a narrow
+"needle", e.g. a log-uniform jitter prior reaching far below the noise (try
+more `num_inner_steps` or `nlive`; tighten the jitter prior). Where the two
+estimates agree, trust them; where they do not, find out why before comparing
+models.
+
+Fits to compare must use the same data. A folder holds one fit: give each
+model and each sampler its own `out_folder`.
+
+## Choosing
+
+- Parameter estimation: NUTS (`blackjax-nuts`). `numpyro-nuts` is the same
+  algorithm, useful as a cross-check.
+- Model comparison: `blackjax-nss`, checked against `model_comparison()` of a
+  NUTS fit; BIC for a quick look.
+- Several modes that matter (e.g. eclipse-time aliases): nested sampling.

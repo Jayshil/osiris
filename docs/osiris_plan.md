@@ -783,6 +783,7 @@ numbers and tolerances.
 | D10 | Phase 7 (`fit_many`, benchmark) | **Decided:** optional; ask again after Phase 5 |
 | D11 | Environment | **Decided:** a new conda env named after the package |
 | D12 | Repository | **Decided:** the user creates the GitHub repository once the name is chosen, and the local folder, probably under `/Users/jaspa/Documents/Codes/`. Do not create remotes yourself |
+| D13 | `plot_fake_allan_deviation` for RV instruments | **Decided 2026-12-15:** light curves only; an RV instrument raises a clear `ValueError` (sparse RV sampling makes the curve uninformative) |
 
 ---
 

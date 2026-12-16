@@ -151,9 +151,6 @@ def run_sampler(model, sampler, checkpoint=None, **options):
     saved = ck.load() if ck is not None else None
     if saved is not None and opts['progress']:
         print(f'{name}: continuing the run saved in {ck.path}', flush=True)
-    if name == 'blackjax-nss':
-        return _blackjax_nss(model, opts, ck, saved)
-    rng = np.random.default_rng(opts['seed'])
     data = model.data
 
     def logdens(z):
@@ -163,10 +160,13 @@ def run_sampler(model, sampler, checkpoint=None, **options):
     lp = jax.jit(logdens)
     try:
         float(lp(jnp.asarray(model.prior_set.unconstrain(model.prior_set.centre()))))
-    except jax.errors.TracerArrayConversionError as exc:
-        raise TypeError('A non-linear function converts JAX arrays to NumPy: write it with '
-                        'jax.numpy (import jax.numpy as jnp; jnp.exp, jnp.sin, ...) for the JAX '
-                        f'samplers ({exc}).') from exc
+    except (jax.errors.TracerArrayConversionError, jax.errors.ConcretizationTypeError) as exc:
+        raise TypeError('A function of yours (non-linear function or extra_loglikelihood) converts '
+                        'JAX arrays to NumPy: write it with jax.numpy (import jax.numpy as jnp; '
+                        f'jnp.exp, jnp.sin, ...) for the JAX samplers ({exc}).') from exc
+    if name == 'blackjax-nss':
+        return _blackjax_nss(model, opts, ck, saved)
+    rng = np.random.default_rng(opts['seed'])
     if saved is not None:
         z0, cov, centre, start, tstart = (saved['start'][k] for k in ('z0', 'cov', 'centre', 'info', 'time'))
     else:

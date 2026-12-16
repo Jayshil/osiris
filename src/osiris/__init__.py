@@ -13,7 +13,8 @@ Usage, as juliet::
 
 Main pieces:
 
-* :class:`load` (inputs) and :class:`fit` (results).
+* :class:`load` (inputs) and :class:`fit` (results); :func:`fit_many` for many
+  fits of one model at once (one compilation, vmapped on a GPU).
 * :class:`MissingPriorError`: every missing prior at once, with suggestions.
 * :class:`PriorSet`: juliet's prior distributions with transforms to an
   unconstrained space for gradient-based samplers.
@@ -43,7 +44,8 @@ from .maps import EclipseMap, EigenMap, lognormal_prior, scale_map_priors  # noq
 from .priors import MissingPriorError  # noqa: E402
 from .load import load  # noqa: E402
 from .fit import fit  # noqa: E402
+from .many import fit_many  # noqa: E402
 
-__all__ = ['load', 'fit', 'MissingPriorError', 'PriorSet', 'JaxModel', 'JaxResults', 'JaxEvaluator', 'run_sampler', 'OPTIONS',
+__all__ = ['load', 'fit', 'fit_many', 'MissingPriorError', 'PriorSet', 'JaxModel', 'JaxResults', 'JaxEvaluator', 'run_sampler', 'OPTIONS',
            'NSS_OPTIONS', 'SAMPLERS', 'EclipseMap', 'EigenMap', 'lognormal_prior',
            'scale_map_priors', '__version__']

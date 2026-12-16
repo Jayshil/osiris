@@ -225,3 +225,5 @@ __marimo__/
 .AppleDouble
 ._*
 Thumbs.db
+# outputs of the example scripts
+examples/output/

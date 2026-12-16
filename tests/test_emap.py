@@ -1,12 +1,15 @@
 """Eclipse mapping (planet maps with jaxoplanet.starry): model accuracy, conventions,
-pixel basis, eigenmaps and priors.
+pixel basis, eigenmaps, priors, and fits with maps (reload, summary, plots, model
+comparison, eigenmap reference and selection, positivity by rejection).
 
 Ported from jstark ``jstark/tests/test_emap.py`` (commit 4b13bd2), keeping the numbers and
-tolerances. The tests of the fit front end (fits, reloads, eigenmap reference and
-selection, positivity by rejection) move with ``osiris.load`` / ``fit`` (Phase 5); the
-spectroscopic ones with Phase 7.
+tolerances; the datasets are now made by ``osiris.load``. The spectroscopic tests
+(``MapCube``) are not ported; the batched-bins test is in ``test_batch.py``.
 """
+import io
 import json
+import os
+import warnings
 
 import numpy as np
 import pytest
@@ -14,10 +17,10 @@ import pytest
 import jax
 import jax.numpy as jnp
 
+import osiris
 from osiris.maps import EclipseMap, lognormal_prior, MapPosterior, expand_pixel_priors, brightness_temperature
-from osiris.models import JaxModel, emap, orbit, planet
+from osiris.models import emap, orbit, planet
 from osiris.distributions import PriorSet
-from _jstark_fit import Fit, LightCurves
 
 P, A, P_RAT = 0.813474, 4.86, 0.158
 INC = np.radians(82.1)
@@ -25,8 +28,25 @@ COSI = np.cos(INC)
 T0 = 2459772.0
 
 
-def BroadbandFit(datasets, priors=None, out_folder='fit', verbose=False, **kw):
-    return Fit(datasets, priors=priors, out_folder=out_folder, **kw)
+def _dataset(lc, priors, folder=None, planet_map=None):
+    """``osiris.load`` of the light curve ``lc`` (``t, y, e``) as instrument LRS, with the
+    suggested nuisance priors (offset, jitter, no dilution) added."""
+    def load(pri):
+        return osiris.load(priors=pri, t_lc={'LRS': lc['t']}, y_lc={'LRS': lc['y']}, yerr_lc={'LRS': lc['e']},
+                           planet_map=planet_map, out_folder=None if folder is None else str(folder))
+    pri = {k: (v if isinstance(v, dict) else {'distribution': v[0], 'hyperparameters': v[1]})
+           for k, v in priors.items()}
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        try:
+            return load(pri)
+        except osiris.MissingPriorError as err:
+            assert not err.problems and len(err.suggested) == len(err.missing), err
+            return load(dict(pri, **err.suggested))
+
+
+def _model(lc, priors, planet_map=None, **opts):
+    return _dataset(lc, priors, planet_map=planet_map).model(**opts)
 
 def _random_y(lmax, seed=1, y00=5e-3):
     rng = np.random.default_rng(seed)
@@ -234,7 +254,7 @@ def test_expand_pixel_priors():
 def _lc(n=1500, seed=0, start=-0.05, cadence=10.34 / 86400):
     t = T0 + 0.5 * P + start + np.arange(n) * cadence
     rng = np.random.default_rng(seed)
-    return LightCurves(t, (1 + rng.normal(0, 2e-4, n))[:, None], np.full((n, 1), 2e-4), wavelength=[7.5])
+    return dict(t=t, y=1 + rng.normal(0, 2e-4, n), e=np.full(n, 2e-4))
 
 
 def _priors(transit=True, pix=('loguniform', [1e-6, 3e-2])):
@@ -247,13 +267,17 @@ def _priors(transit=True, pix=('loguniform', [1e-6, 3e-2])):
 
 
 
-def test_map_and_fp_priors_refused(tmp_path):
-    """A planet map and fp priors on one dataset (from jstark's test_front_end_and_errors)."""
+def test_front_end_and_errors(tmp_path):
+    ds = _dataset(_lc(), _priors(), planet_map=EclipseMap(lmax=2))
+    assert sum(k.startswith('pix') for k in ds.priors) == 16
+    assert ds.models['LRS']['map'] and ds.models['LRS']['eclipse'] and ds.models['LRS']['phasecurve']
+    ds2 = _dataset(_lc(), _priors(), planet_map=EclipseMap(lmax=1, npix=8))
+    assert ds2.fingerprint() != ds.fingerprint()
     bad = _priors() | {'fp_p1': ('uniform', [0, 0.01])}
-    fb = BroadbandFit({'LRS': _lc()}, priors=bad, out_folder=str(tmp_path / 'b'), planet_map=EclipseMap(),
-                      verbose=False)
     with pytest.raises(ValueError, match='planet map'):
-        JaxModel.from_fit(fb)
+        _model(_lc(), bad, planet_map=EclipseMap())
+    with pytest.raises(ValueError, match='planet tags'):
+        _dataset(_lc(), _priors(), planet_map={'b': EclipseMap()})
 
 
 def test_uniform_map_model_equals_fp_eclipse_with_light_travel_delay(tmp_path):
@@ -268,9 +292,7 @@ def test_uniform_map_model_equals_fp_eclipse_with_light_travel_delay(tmp_path):
     del pfp['pix_p1']
     pfp['fp_p1'] = ('uniform', [0., 0.01])
     opts = dict(light_travel_delay=True, stellar_radius=0.667)
-    fm = BroadbandFit({'LRS': lc}, priors=pmap, out_folder=str(tmp_path / 'm'), planet_map=m, verbose=False)
-    ff = BroadbandFit({'LRS': lc}, priors=pfp, out_folder=str(tmp_path / 'f'), verbose=False)
-    jm, jf = JaxModel.from_fit(fm, **opts), JaxModel.from_fit(ff, **opts)
+    jm, jf = _model(lc, pmap, planet_map=m, **opts), _model(lc, pfp, **opts)
     rng = np.random.default_rng(0)
     for _ in range(5):
         fp = rng.uniform(1e-3, 8e-3)
@@ -334,16 +356,15 @@ def test_uniform_eclipse_control_model(tmp_path):
     lc = _lc(n=1000)
     out = {}
     for u in (False, True):
-        fit = BroadbandFit({'LRS': lc}, priors=_priors(transit=False), out_folder=str(tmp_path / str(u)),
-                           planet_map=EclipseMap(lmax=2, uniform_eclipse=u), verbose=False)
-        assert ('uniform_eclipse' in repr(fit.planet_maps['p1'])) == u
-        jm = JaxModel.from_fit(fit)
+        ds = _dataset(lc, _priors(transit=False), planet_map=EclipseMap(lmax=2, uniform_eclipse=u))
+        assert ('uniform_eclipse' in repr(ds.planet_maps['p1'])) == u
+        jm = ds.model()
         x = jm.prior_set.centre()
         x[[i for i, k in enumerate(jm.prior_set.free) if k.startswith('pix')]] = \
             np.asarray(EclipseMap(lmax=2).Y2P @ np.asarray(_random_y(2, seed=8)))
         out[u] = (jm, x, jm.evaluate(x, 'LRS')['planet'])
     jm, x, _ = out[False]
-    parts = jm.map_parts(jm.params(jnp.asarray(x)), 'LRS', jnp.asarray(np.sort(lc.times)))
+    parts = jm.map_parts(jm.params(jnp.asarray(x)), 'LRS', jnp.asarray(np.sort(lc['t'])))
     assert np.max(np.abs(np.asarray(parts['planet']) + 1 - out[False][2])) < 1e-12
     assert np.max(np.abs(np.asarray(parts['uniform']) + 1 - out[True][2])) < 1e-12
     assert np.max(np.abs(out[True][2] - out[False][2])) > 1e-6
@@ -351,11 +372,10 @@ def test_uniform_eclipse_control_model(tmp_path):
 
 def test_positive_grid_penalises_negative_maps(tmp_path):
     lc = _lc(n=600)
-    fit = BroadbandFit({'LRS': lc}, priors=_priors(transit=False), out_folder=str(tmp_path / 'g'),
-                       planet_map=EclipseMap(lmax=2, positive='grid'), verbose=False)
-    assert "positive='grid'" in repr(fit.planet_maps['p1'])
-    jm = JaxModel.from_fit(fit)
-    m = fit.planet_maps['p1']
+    ds = _dataset(lc, _priors(transit=False), planet_map=EclipseMap(lmax=2, positive='grid'))
+    assert "positive='grid'" in repr(ds.planet_maps['p1'])
+    jm = ds.model()
+    m = ds.planet_maps['p1']
     ip = [i for i, k in enumerate(jm.prior_set.free) if k.startswith('pix')]
     x = jm.prior_set.centre()
     y = np.zeros(9)
@@ -368,8 +388,7 @@ def test_positive_grid_penalises_negative_maps(tmp_path):
     l_pos = float(jm.log_likelihood(x))
     # soft wall: finite, far below, with a gradient pushing back; no penalty for a positive map
     assert np.isfinite(l_neg) and l_pos - l_neg > 1e6 and np.all(np.isfinite(g)) and np.any(g[ip] != 0)
-    jm2 = JaxModel.from_fit(BroadbandFit({'LRS': lc}, priors=_priors(transit=False), out_folder=str(tmp_path / 'p'),
-                                         planet_map=EclipseMap(lmax=2), verbose=False))
+    jm2 = _model(lc, _priors(transit=False), planet_map=EclipseMap(lmax=2))
     assert abs(float(jm2.log_likelihood(x)) - l_pos) < 1e-9
 
 
@@ -456,17 +475,16 @@ def test_eigenmap_with_all_components_is_the_harmonic_model(tmp_path):
     from osiris.maps import EigenMap, eigen_basis
     lc = _lc(n=1200)
     m = EigenMap(lmax=2, positive='none')
-    V, rms, frac = eigen_basis(2, lc.times, T0, P, A, COSI, 0., np.pi / 2, P_RAT)
+    V, rms, frac = eigen_basis(2, lc['t'], T0, P, A, COSI, 0., np.pi / 2, P_RAT)
     m.set_basis(V, rms, frac)
-    fit = BroadbandFit({'LRS': lc}, priors=_eig_priors(), out_folder=str(tmp_path / 'e'), planet_map=m, verbose=False)
-    jm = JaxModel.from_fit(fit)
+    jm = _model(lc, _eig_priors(), planet_map=m)
     y = np.asarray(_random_y(2, seed=3))
     w = np.linalg.solve(V, y[1:])
     vals = {'fmap_p1': y[0], 't0_p1': T0, 'a_p1': A, 'b_p1': A * COSI, 'p_p1': P_RAT, 'mflux_LRS': 0., 'sigma_w_LRS': 10.}
     vals.update({f'eig{k + 1}_p1': w[k] for k in range(8)})
     x = np.array([vals[k] for k in jm.prior_set.free])
     got = np.asarray(jm.evaluate(x, 'LRS')['planet']) - 1.
-    ref = np.asarray(emap.planet_flux(jnp.asarray(y), jnp.asarray(np.sort(lc.times)), T0, P, A, COSI, 0., np.pi / 2,
+    ref = np.asarray(emap.planet_flux(jnp.asarray(y), jnp.asarray(np.sort(lc['t'])), T0, P, A, COSI, 0., np.pi / 2,
                                       P_RAT, 2)[0])
     assert np.max(np.abs(got - ref)) < 1e-12
 
@@ -487,3 +505,154 @@ def test_scale_map_priors():
     with pytest.raises(ValueError, match='cannot scale'):
         scale_map_priors({'eig_p1': ('beta', [1., 1.])}, 2.)
 
+
+
+# ----------------------------------------------------------------------------
+# Fits with maps (osiris.load / fit)
+# ----------------------------------------------------------------------------
+GEO = {'b_p1': ('fixed', 0.66), 'a_p1': ('fixed', A), 'p_p1': ('fixed', P_RAT), 't0_p1': ('fixed', T0)}
+SHORT_MAP = dict(sampler='blackjax-nuts', nwarmup=200, nsamples=200, nchains=2, checkpoint_every=None,
+                 progress=False)
+
+
+def _dipole_lc(lon0=25., level=4e-3, amp=3e-3, seed=5):
+    """A synthetic eclipse of a constant + dipole map (pixel map, lmax 1), hot spot at
+    longitude ``lon0``, 100 ppm noise."""
+    lc0 = _lc(n=900, start=-0.065)
+    em = EclipseMap(lmax=1, npix=8)
+    jm0 = _model(lc0, _priors(transit=False, pix=('uniform', [0., 0.012])) | GEO, planet_map=em)
+    v = np.cos(np.radians(em.lat)) * np.cos(np.radians(em.lon - lon0))
+    truth = {f'pix{k}_p1': level + amp * v[k] for k in range(em.npix)} | {'mflux_LRS': 0., 'sigma_w_LRS': 1.}
+    model = np.asarray(jm0.evaluate(np.array([truth[k] for k in jm0.prior_set.free]), 'LRS')['planet'])
+    rng = np.random.default_rng(seed)
+    return dict(t=lc0['t'], y=model * (1 + rng.normal(0, 1e-4, model.size)), e=np.full(model.size, 1e-4))
+
+
+def _quiet_fit(ds, **kw):
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        return ds.fit(**kw)
+
+
+def _draw(fig_or_ax):
+    """Draw a figure (Mollweide contours once failed only when drawn)."""
+    import matplotlib.pyplot as plt
+    plt.savefig(io.BytesIO(), format='png')
+    plt.close('all')
+
+
+def test_map_fit_reload_summary_plots_and_comparison(tmp_path):
+    """A short NUTS fit of a small synthetic eclipse with a dipole map: runs end to end,
+    reloads to the same summary, plots (each figure drawn and saved), and gives BIC / IS
+    evidence."""
+    import matplotlib
+    matplotlib.use('Agg')
+    lon0 = 25.
+    pri = _priors(transit=False, pix=('uniform', [0., 0.012])) | GEO
+    ds = _dataset(_dipole_lc(lon0), pri, folder=tmp_path / 'f', planet_map=EclipseMap(lmax=1, npix=8))
+    fit = _quiet_fit(ds, **SHORT_MAP)
+    s = fit.summary()
+    row = {r['name']: r for r in s}
+    assert 'hotspot_lon_p1_deg' in row and 'fday_p1_ppm' in row
+    # the eclipse alone constrains the dayside longitude structure
+    assert abs(row['hotspot_lon_p1_deg']['median'] - lon0) < 4 * max(row['hotspot_lon_p1_deg']['err_plus'], 2.)
+    re = osiris.fit.load(str(tmp_path / 'f'))
+    assert np.allclose(re.summary(save=False)['median'], s['median'])
+    assert re.planet_map().maps.shape[1:] == (90, 180)
+    pl = re.plots(N=300)
+    for f in (lambda: pl.plot_map_summary(wave=np.linspace(5, 10.5, 50), teff_star=4400., save=True),
+              lambda: pl.plot_map(save=True), lambda: pl.plot_map(what='snr', projection='rect'),
+              lambda: pl.plot_disk(save=True), lambda: pl.plot_hotspot(save=True),
+              lambda: pl.plot_lon_profile(save=True), lambda: pl.plot_eclipse_signal('LRS', save=True),
+              lambda: pl.phase_folded_lc(), lambda: pl.full_model_lc(save=True)):
+        _draw(f())
+    for name in ('map_summary_p1', 'map_median_p1', 'map_disk_p1', 'map_hotspot_p1', 'map_lon_profile_p1',
+                 'map_eclipse_signal_LRS', 'full_model_LRS'):
+        assert os.path.isfile(tmp_path / 'f' / f'{name}.png'), name
+    with pytest.raises(ValueError, match='no planet map'):
+        pl.plot_map(planet='p2')
+    mc = re.model_comparison(nsamples=4000)
+    assert np.isfinite(mc['bic']) and np.isfinite(mc['lnZ_is']) and mc['k'] == re.model.prior_set.ndim
+    assert os.path.isfile(tmp_path / 'f' / 'model_comparison.json')
+
+
+def test_eigenmap_fit_reference_reload_and_selection(tmp_path, monkeypatch):
+    """Automatic reference orbit, a short NUTS fit of a synthetic dipole eclipse with
+    positive='reject', reload with the stored basis, the stored basis reused by the same
+    fit, and BIC selection of lmax and N."""
+    from osiris.maps import EigenMap
+    lon0 = 25.
+    pri = _eig_priors() | GEO
+    lc = _dipole_lc(lon0)
+    fit = _quiet_fit(_dataset(lc, pri, folder=tmp_path / 'f', planet_map=EigenMap(lmax=1)), **SHORT_MAP)
+    b = fit.planet_maps['p1'].eigenbasis
+    assert b is not None and abs(b['reference']['b'] - 0.66) < 1e-9
+    # positive='reject' (default): only draws with positive maps remain, the chains stay whole
+    keep = fit.results.keep
+    assert keep is not None and keep.shape == (2, 200) and 0 < keep.sum() <= keep.size
+    assert fit.values('fmap_p1').size == keep.sum()
+    assert np.min(fit.planet_map().quantities['map_min']) > 0.
+    assert fit.summary(save=False).meta['positive_kept'] == keep.mean()
+    mc = fit.model_comparison(save=False, nsamples=4000)
+    assert 0. < mc['is_prior_positive'] <= 1. and mc['positive_kept'] == keep.mean()
+    assert abs(mc['lnZ_is'] - (mc['is_lnZ_restricted'] - np.log(mc['is_prior_positive']))) < 1e-9
+    assert np.isfinite(mc['lnZ_is']) and mc['lnl_max'] >= np.max(fit.results.flat()[1]) - 1e-9
+    row = {r['name']: r for r in fit.summary()}
+    assert abs(row['hotspot_lon_p1_deg']['median'] - lon0) < 4 * max(row['hotspot_lon_p1_deg']['err_plus'], 2.)
+    re = osiris.fit.load(str(tmp_path / 'f'))
+    assert isinstance(re.planet_maps['p1'], EigenMap)
+    assert np.allclose(re.planet_maps['p1'].matrix, fit.planet_maps['p1'].matrix)
+    assert np.array_equal(re.results.keep, keep)
+    assert np.allclose(re.summary(save=False)['median'], fit.summary()['median'])
+    # a freshly loaded fit: the positivity wall is first built inside the jitted objective
+    mc2 = osiris.fit.load(str(tmp_path / 'f')).model_comparison(evidence=False, save=False)
+    assert abs(mc2['lnl_max'] - mc['lnl_max']) < 0.5
+    # the same fit again: the stored basis is used (no new reference), the results load
+    monkeypatch.setattr(osiris.fit, 'eigen_reference', lambda *a, **k: pytest.fail('basis recomputed'))
+    again = _quiet_fit(_dataset(lc, pri, folder=tmp_path / 'f', planet_map=EigenMap(lmax=1)), **SHORT_MAP)
+    assert np.allclose(again.planet_maps['p1'].matrix, fit.planet_maps['p1'].matrix)
+    assert np.array_equal(again.results.keep, keep)
+    monkeypatch.undo()
+    tab = fit.select_eigenmap(lmax=(1, 2), nstart=2)
+    assert tab['dbic'][0] == 0 and np.all(np.diff(tab['bic']) >= 0) and tab['lmax'][0] == 1
+    with pytest.raises(ValueError, match='EigenMap'):
+        osiris.fit.load(str(tmp_path / 'f')).select_eigenmap(planet='p2')
+
+
+@pytest.mark.slow
+def test_reject_nested_sampling_lnz_matches_nuts_importance_sampling(tmp_path):
+    """positive='reject' with blackjax-nss: its lnZ, corrected for the dropped draws and the
+    positive prior fraction, agrees with NUTS + importance sampling on the same constrained
+    posterior (a dipole whose darkest point is near zero, so many draws are dropped).
+
+    The jitter is fixed: with a log-uniform sigma_w prior reaching far below the noise,
+    blackjax-nss underestimates lnZ (jstark notes 5.18, the "needle" of the jitter
+    plateau); on these un-normalised data by 2 nats (0.5 on jstark's normalised ones),
+    which would hide what this test checks, the positivity correction."""
+    from osiris.maps import EigenMap
+    pri = _eig_priors() | GEO | {'sigma_w_LRS': ('fixed', 1.)}
+    lc = _dipole_lc(level=2.5e-3, amp=2.5e-3, seed=11)
+    ref = {'t0_p1': T0, 'b_p1': 0.66, 'a_p1': A, 'p_p1': P_RAT}
+    fits = {}
+    for name, opts in (('nuts', dict(nwarmup=300, nsamples=1500, nchains=2)), ('nss', dict(nlive=300))):
+        ds = _dataset(lc, pri, folder=tmp_path / name, planet_map=EigenMap(lmax=1, reference=ref))
+        fits[name] = _quiet_fit(ds, sampler=f'blackjax-{name}', checkpoint_every=None, progress=False, **opts)
+    nuts, nss = fits['nuts'].results, fits['nss'].results
+    for r in (nuts, nss):
+        assert 0.1 < r.nkept / r.keep.size < 0.9            # the correction matters
+    pos = nss.start['positive']
+    assert abs(pos['kept'] - nuts.nkept / nuts.keep.size) < 0.1
+    assert abs(nss.lnZ - (pos['lnZ_unconstrained'] + np.log(pos['kept']) - np.log(pos['prior_positive']))) < 1e-9
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        mc = fits['nuts'].model_comparison(save=False)
+    assert mc['is_prior_positive'] == pos['prior_positive']       # same prior draws
+    err = np.hypot(nss.lnZerr, mc['is_lnZerr'])
+    assert abs(nss.lnZ - mc['lnZ_is']) < 0.5 + 3 * err, (nss.lnZ, mc['lnZ_is'], err)
+    # reload: the corrected lnZ and the mask are stored, not applied twice
+    re = osiris.fit.load(str(tmp_path / 'nss'))
+    assert re.results.lnZ == nss.lnZ and np.array_equal(re.results.keep, nss.keep)
+    print(f"NSS lnZ {nss.lnZ:.3f} +- {nss.lnZerr:.3f} (kept {pos['kept']:.3f}, unconstrained "
+          f"{pos['lnZ_unconstrained']:.3f}); NUTS+IS {mc['lnZ_is']:.3f} +- {mc['is_lnZerr']:.3f} "
+          f"(kept {nuts.nkept / nuts.keep.size:.3f}, restricted {mc['is_lnZ_restricted']:.3f}); "
+          f"prior positive {pos['prior_positive']:.4f}")

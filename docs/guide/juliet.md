@@ -1,0 +1,54 @@
+# Coming from juliet
+
+osiris reads juliet's inputs and gives juliet's outputs: the same parameter
+names, prior distributions and file formats, `load` and `fit` with juliet's
+arguments, `results.posteriors`, `results.lc.evaluate` / `results.rv.evaluate`
+with juliet's arguments, and a `posteriors.txt` laid out as `posteriors.dat`.
+Its models agree with juliet's to 0.1 ppm for transits with quadratic limb
+darkening (the test suite compares them at prior draws).
+
+```python
+# juliet
+dataset = juliet.load(priors=priors, t_lc=t, y_lc=f, yerr_lc=e, out_folder='fit')
+results = dataset.fit(sampler='dynesty')
+# osiris
+dataset = osiris.load(priors=priors, t_lc=t, y_lc=f, yerr_lc=e, out_folder='fit')
+results = dataset.fit(sampler='blackjax-nuts')     # or 'blackjax-nss' for ln Z
+```
+
+## What differs
+
+| | juliet | osiris |
+| --- | --- | --- |
+| samplers | dynesty, MultiNest, UltraNest, emcee, zeus | NUTS (blackjax, numpyro), nested slice sampling (blackjax); juliet's sampler options raise a `TypeError` |
+| missing priors | an error at the first missing name, or a default | `MissingPriorError` listing all of them, with suggestions (`err.suggested`) |
+| missing `fp_` of an eclipse | 100 ppm | an error |
+| normalisation | none | none (`standardise_lm=True` standardises linear regressors on request) |
+| RV trend reference `ta` | 2458460 | the middle of the RV times (`ta=` in `fit` sets it) |
+| ramps | non-linear functions | also `rampamp_`/`ramptau_` priors |
+| Matern GP | celerite's eps = 0.01 approximation | exact Matern-3/2 |
+| george GPs | approximate HODLR solver | exact |
+| non-linear functions of RV instruments | read, not applied (2.2.10) | applied |
+| TTVs of several planets in one instrument | the last planet's shifted times for all | each planet's own times |
+| `T_` TTV priors | `P_`/`t0_` priors still needed elsewhere | `P_`, `t0_` derived for every dataset; priors on them refused |
+| a folder with earlier results | reused without checking that they match | loaded if data, priors and model options match; otherwise refused (`overwrite=True` deletes them) |
+| reloading | `juliet.fit` on the folder | `osiris.fit.load(folder)` |
+| functions of your own | NumPy | `jax.numpy` |
+| `starting_point`, `matern_eps`, `george_hodlr` | options | not taken (`TypeError` explains) |
+
+## Not available
+
+- One GP over the combined residuals of all instruments (`GP_..._lc`,
+  `GP_..._rv`): give each instrument its own GP, with hyperparameters shared
+  by naming several instruments.
+- catwoman transits (`p1_`, `p2_`, `phi_`), Lambertian and kelp phase curves:
+  a `NotImplementedError`.
+- dynesty-specific results (`results.posteriors['dynesty_output']`, ...).
+
+## What is new
+
+NUTS with whitened coordinates, checkpoints and resume, eclipse maps,
+two-SHO and SHO-rho kernels, log-normal priors, exponential ramps, shared GP
+hyperparameters, importance-sampling evidence and BIC
+(`model_comparison`), `summary` with derived quantities, `noise`,
+`residuals`, RV plots, and GPU support.

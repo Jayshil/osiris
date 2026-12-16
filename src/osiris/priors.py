@@ -231,9 +231,11 @@ def stray_priors(priors, names, rv_names=()):
         if parts[0] == 'sigma' and parts[1:2] == ['w']:
             ds, known = parts[2:], names | rv_names
         elif parts[0] == 'GP':
-            ds = parts[2:]
+            ds, known = parts[2:], names | rv_names
             if ds in (['lc'], ['rv']):            # juliet's global GPs
                 continue
+        elif re.fullmatch(r'theta\d+', parts[0]):
+            ds, known = parts[1:], names | rv_names
         elif parts[0] == 'mu':
             ds, known = parts[1:], rv_names
         elif _DATASET_PARAMETER.fullmatch(parts[0]):
@@ -273,14 +275,15 @@ def _global_or_covers(priors, prefix, name, nplanet_parts=1):
     return False
 
 
-def _gp_defaults(kernel, x):
-    """Broad priors for a kernel given its 1D regressor ``x`` (suggestions only)."""
+def _gp_defaults(kernel, x, amp=None):
+    """Broad priors for a kernel given its 1D regressor ``x`` (suggestions only).
+    ``amp``: prior of the amplitude ``sigma`` (default: relative flux, 1e-6 to 1e-2)."""
     x = np.asarray(x, float)
     x = x[np.isfinite(x)]
     dx = np.nanmedian(np.abs(np.diff(np.sort(x))))
     dx = dx if dx > 0 else np.ptp(x) / max(x.size, 1)
     span = np.ptp(x)
-    amp = ('loguniform', [1e-6, 1e-2])          # relative flux
+    amp = amp or ('loguniform', [1e-6, 1e-2])
     if kernel == 'matern':
         return {'sigma': amp, 'rho': ('loguniform', [dx, 10. * span])}
     if kernel == 'exp':

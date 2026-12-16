@@ -93,12 +93,19 @@ class load:
         ``{instrument: array}``: GP inputs, 1D (celerite kernels) or ``(n, k)``
         (george kernels). The names of the ``GP_`` priors choose the kernel.
     linear_regressors_rv, GP_regressors_rv : dict
-        Not available yet (they raise).
+        The same for radial velocities: ``theta<i>_<inst>`` coefficients (in the units
+        of the RVs) and a GP per instrument (``GP_sigma_HARPS``, ...; hyperparameters
+        shared by several instruments are named after all of them, e.g.
+        ``GP_rho_HARPS_ESPRESSO``). The GP amplitudes of the george kernels are in the
+        units of the RVs (in ppm for light curves), as in juliet.
     non_linear_functions : dict
-        ``{instrument: {'function': f, 'regressor': x, 'multiplicative': bool}}``.
-        ``f(x, parameters)`` must use ``jax.numpy``; ``parameters`` is the dict of
-        all parameter values. ``regressor``: one row per point of the instrument
-        (default: its times). Additive by default, as in juliet.
+        ``{instrument: {'function': f, 'regressor': x, 'multiplicative': bool}}``, for
+        light curves and radial velocities. ``f(x, parameters)`` must use
+        ``jax.numpy``; ``parameters`` is the dict of all parameter values.
+        ``regressor``: one row per point of the instrument (default: its times).
+        Additive by default, as in juliet; applied to the deterministic model after
+        the linear model (and the ramp). juliet 2.2.10 reads them for RV instruments
+        but does not apply them; osiris applies them as for light curves.
     ld_laws : str or dict
         Limb-darkening law of every instrument (``'quadratic'``), juliet's string
         ``'TESS-quadratic,NRS1-power-2'``, or ``{instrument: law}``.
@@ -123,8 +130,13 @@ class load:
         Eclipse mapping (:mod:`osiris.maps`): a map for planet ``p1``, or
         ``{'p1': map}``.
     standardise_lm : bool
-        Standardise each linear regressor (mean 0, standard deviation 1); the
-        means and standard deviations are kept in ``lm_stats``.
+        Standardise each linear regressor (mean 0, standard deviation 1), of light
+        curves and radial velocities; the means and standard deviations are kept in
+        ``lm_stats``.
+    extra_loglikelihood : function or dict
+        A term added to the log-likelihood: ``f(parameters)`` returning a scalar,
+        written with ``jax.numpy`` (``parameters``: the dict of all parameter values),
+        or juliet's ``{'loglikelihood': f}``. :meth:`osiris.fit.load` needs it again.
     """
 
     def __init__(self, priors=None, input_folder=None, t_lc=None, y_lc=None, yerr_lc=None,
@@ -134,7 +146,7 @@ class load:
                  LMlceparamfile=None, LMrveparamfile=None, ld_laws='quadratic', priorfile=None,
                  lc_instrument_supersamp=None, lc_n_supersamp=None, lc_exptime_supersamp=None,
                  verbose=False, non_linear_functions=None, groups=None, planet_map=None,
-                 standardise_lm=False, **kwargs):
+                 standardise_lm=False, extra_loglikelihood=None, **kwargs):
         for k in kwargs:
             if k in _JULIET_ONLY:
                 raise TypeError(f'load(): {k} is a juliet option that osiris does not take '
@@ -205,13 +217,16 @@ class load:
         def per_lc(value, what):
             return expand_group_options(_per_instrument(value, what, names_lc), self.groups)
 
+        def per_rv(value, what):
+            return expand_group_options(_per_instrument(value, what, names_rv), self.groups)
+
         lin = per_lc(linear_regressors_lc, 'linear_regressors_lc')
         gpr = per_lc(GP_regressors_lc, 'GP_regressors_lc')
-        if _per_instrument(linear_regressors_rv, 'linear_regressors_rv', names_rv) or \
-                _per_instrument(GP_regressors_rv, 'GP_regressors_rv', names_rv):
-            raise NotImplementedError('Linear models and GPs on radial velocities are not available yet '
-                                      'in osiris.')
+        lin_rv = per_rv(linear_regressors_rv, 'linear_regressors_rv')
+        gpr_rv = per_rv(GP_regressors_rv, 'GP_regressors_rv')
         self.non_linear = self._check_non_linear(non_linear_functions, names_lc, names_rv)
+        from .models.model import _extra_function
+        self.extra_loglikelihood = _extra_function(extra_loglikelihood)
         self.supersample = self._check_supersample(lc_instrument_supersamp, lc_n_supersamp,
                                                    lc_exptime_supersamp)
         self.ld_laws = self._check_ld_laws(ld_laws)
@@ -223,7 +238,8 @@ class load:
             self.data[n] = self._light_curve(n, t_lc[n], y_lc[n], yerr_lc[n], lin.get(n), gpr.get(n))
         self.rvs, self.index_rv = {}, {}
         for n in self.inames_rv:
-            self.rvs[n] = self._radial_velocities(n, t_rv[n], y_rv[n], yerr_rv[n])
+            self.rvs[n] = self._radial_velocities(n, t_rv[n], y_rv[n], yerr_rv[n], lin_rv.get(n),
+                                                  gpr_rv.get(n))
 
         # ---- priors -------------------------------------------------------------
         from .maps import expand_map_priors
@@ -262,12 +278,8 @@ class load:
         if not isinstance(nlf, dict) or 'function' in nlf:
             raise TypeError("non_linear_functions: give {instrument: {'function': f, 'regressor': x, "
                             "'multiplicative': bool}}.")
-        rv = [k for k in nlf if k in names_rv]
-        if rv:
-            raise NotImplementedError(f'Non-linear functions on radial velocities ({rv}) are not '
-                                      'available yet in osiris.')
         out = {}
-        for n, spec in expand_group_options(_per_instrument(nlf, 'non_linear_functions', names_lc),
+        for n, spec in expand_group_options(_per_instrument(nlf, 'non_linear_functions', names_lc + names_rv),
                                             self.groups).items():
             spec = dict(spec) if isinstance(spec, dict) else {'function': spec}
             unknown = set(spec) - {'function', 'regressor', 'multiplicative'}
@@ -340,10 +352,13 @@ class load:
             return out
         raise TypeError('planet_map: an EclipseMap or EigenMap, or {planet: map}.')
 
-    def _light_curve(self, n, t, y, e, X, G):
+    def _rows(self, what, n, t, y, e, X, G, N=None, keys=('t', 'y', 'e'), min_points=2):
+        """Data of one instrument: the rows with finite values, sorted by a 1D GP regressor
+        (the celerite kernels need it), linear regressors standardised if asked.
+        Returns ``(dict, index of the rows kept)``."""
         t, y, e = (np.asarray(v, float).ravel() for v in (t, y, e))
         if not t.size == y.size == e.size:
-            raise ValueError(f'Instrument {n}: {t.size} times, {y.size} fluxes, {e.size} errors.')
+            raise ValueError(f'{what} {n}: {t.size} times, {y.size} values, {e.size} errors.')
         cols = {}
         if X is not None:
             X = np.asarray(X, float)
@@ -351,29 +366,28 @@ class load:
         if G is not None:
             G = np.asarray(G, float)
             cols['G'] = G[:, 0] if G.ndim == 2 and G.shape[1] == 1 else G
-        nl = self.non_linear.get(n)
-        if nl is not None:
-            cols['N'] = t.copy() if nl['regressor'] is None else nl['regressor']
+        if N is not None:
+            cols['N'] = N
         for k, v in cols.items():
             if v.shape[0] != t.size:
-                raise ValueError(f'Instrument {n}: {v.shape[0]} rows of {dict(X="linear", G="GP", N="non-linear function")[k]} '
+                raise ValueError(f'{what} {n}: {v.shape[0]} rows of '
+                                 f'{dict(X="linear", G="GP", N="non-linear function")[k]} '
                                  f'regressors for {t.size} points.')
         ok = np.isfinite(t) & np.isfinite(y) & np.isfinite(e)
         for v in cols.values():
             ok &= np.all(np.isfinite(v.reshape(t.size, -1)), axis=1)
         if not ok.all():
-            warnings.warn(f'Instrument {n}: {int((~ok).sum())} of {t.size} points have non-finite '
+            warnings.warn(f'{what} {n}: {int((~ok).sum())} of {t.size} points have non-finite '
                           'values and are left out.')
-        if ok.sum() < 2:
-            raise ValueError(f'Instrument {n}: {int(ok.sum())} usable points.')
+        if ok.sum() < min_points:
+            raise ValueError(f'{what} {n}: {int(ok.sum())} usable points.')
         idx = np.flatnonzero(ok)
         G = cols.get('G')
         if G is not None and G.ndim == 1 and np.any(np.diff(G[idx]) < 0):
-            # the celerite kernels need a sorted GP regressor: fit the points in its order
             idx = idx[np.argsort(G[idx], kind='stable')]
             if self.verbose:
                 print(f'{n}: sorted by its GP regressor')
-        d = dict(t=t[idx], y=y[idx], e=e[idx])
+        d = dict(zip(keys, (t[idx], y[idx], e[idx])))
         for k, v in cols.items():
             d[k] = v[idx]
         if 'X' in d and self.standardise_lm:
@@ -383,22 +397,26 @@ class load:
             self.lm_stats[n] = np.stack([m, s], axis=1)
         if 'X' not in d:
             d['X'] = np.zeros((idx.size, 0))
+        return d, idx
+
+    def _light_curve(self, n, t, y, e, X, G):
+        nl = self.non_linear.get(n)
+        N = None
+        if nl is not None:
+            N = np.asarray(t, float).ravel().copy() if nl['regressor'] is None else nl['regressor']
+        d, idx = self._rows('Instrument', n, t, y, e, X, G, N)
         d['ramp_x'] = d['t'] - d['t'].min()
         self.index_lc[n] = idx
         return d
 
-    def _radial_velocities(self, n, t, y, e):
-        t, y, e = (np.asarray(v, float).ravel() for v in (t, y, e))
-        if not t.size == y.size == e.size:
-            raise ValueError(f'RV instrument {n}: {t.size} times, {y.size} velocities, {e.size} errors.')
-        ok = np.isfinite(t) & np.isfinite(y) & np.isfinite(e)
-        if not ok.all():
-            warnings.warn(f'RV instrument {n}: {int((~ok).sum())} of {t.size} points have non-finite '
-                          'values and are left out.')
-        if not ok.any():
-            raise ValueError(f'RV instrument {n}: no usable point.')
-        self.index_rv[n] = np.flatnonzero(ok)
-        return dict(t=t[ok], rv=y[ok], err=e[ok])
+    def _radial_velocities(self, n, t, y, e, X=None, G=None):
+        nl = self.non_linear.get(n)
+        N = None
+        if nl is not None:
+            N = np.asarray(t, float).ravel().copy() if nl['regressor'] is None else nl['regressor']
+        d, idx = self._rows('RV instrument', n, t, y, e, X, G, N, keys=('t', 'rv', 'err'), min_points=1)
+        self.index_rv[n] = idx
+        return d
 
     def _cadence(self, n):
         dt = np.diff(np.sort(self.data[n]['t']))
@@ -408,8 +426,22 @@ class load:
     def _check_model(self):
         """Build the model once: every missing prior is reported here, before any fit.
         The eclipse time rule (``t_secondary`` unless ``light_travel_delay``) depends on
-        a fit option and is checked by :meth:`fit`."""
-        model = self.model(strict=False)
+        a fit option and is checked by :meth:`fit`. Eigenmaps not computed yet (the fit
+        computes them) get a placeholder basis here: the priors do not depend on it."""
+        from types import SimpleNamespace
+        from .maps import EclipseMap
+        from .models import JaxModel
+        maps = {}
+        for k, m in self.planet_maps.items():
+            if getattr(m, 'kind', '') == 'eigen' and m.eigenbasis is None:
+                m = EclipseMap.from_spec(m.spec())
+                m.set_basis(np.eye(m.ncoef - 1))
+            maps[k] = m
+        proxy = SimpleNamespace(data=self.data, priors=self.priors, non_linear=self.non_linear,
+                                supersample=self.supersample, aliases=self.aliases, rvs=self.rvs,
+                                planet_maps=maps, _ld_string=self._ld_string,
+                                extra_loglikelihood=self.extra_loglikelihood)
+        model = JaxModel.from_fit(proxy, strict=False)
         missing = {k: v for k, v in model.missing.items() if not k.startswith('t_secondary_')}
         if missing or model.problems:
             raise MissingPriorError(missing, model.problems)
@@ -441,7 +473,12 @@ class load:
             kinds = [k for k in ('transit', 'eclipse', 'phasecurve') if r[k]] or ['systematics only']
             print(f'{n}: {", ".join(parts)}; model = {" + ".join(kinds)}')
         for n, v in self.rvs.items():
-            print(f'{n}: {v["t"].size} radial velocities')
+            parts = [f'{v["t"].size} radial velocities']
+            if v['X'].shape[1]:
+                parts.append(f'{v["X"].shape[1]} linear regressor(s)')
+            if 'G' in v:
+                parts.append('GP')
+            print(f'{n}: {", ".join(parts)}')
 
     def fingerprint(self, model_options=None):
         """Hash of the data, regressors, priors and model settings (and ``model_options``)."""
@@ -457,11 +494,14 @@ class load:
         h.update(json.dumps(self.supersample, sort_keys=True).encode())
         for n, v in self.rvs.items():
             h.update(f'RV {n}'.encode())
-            for k in ('t', 'rv', 'err'):
-                h.update(np.ascontiguousarray(v[k], float).tobytes())
+            for k in ('t', 'rv', 'err', 'X', 'G'):
+                if k in v:
+                    h.update(np.ascontiguousarray(v[k], float).tobytes())
         for n, nl in self.non_linear.items():
             h.update(f"{n} {nl['multiplicative']} {_describe_function(nl['function'])}".encode())
-            h.update(np.ascontiguousarray(self.data[n]['N'], float).tobytes())
+            h.update(np.ascontiguousarray((self.data.get(n) or self.rvs[n])['N'], float).tobytes())
+        if getattr(self, 'extra_loglikelihood', None) is not None:
+            h.update(f'extra {_describe_function(self.extra_loglikelihood)}'.encode())
         for k, m in sorted(self.planet_maps.items()):
             h.update(f'map {k} {json.dumps(m.spec(fingerprint=True), sort_keys=True)}'.encode())
         if model_options:
@@ -474,7 +514,8 @@ class load:
 
     def save(self, folder=None):
         """Write the inputs as text in juliet's formats (``lc.txt``, ``rvs.txt``,
-        ``priors.txt``, ``LM_lc_regressors.txt``, ``GP_lc_regressors.txt``) into
+        ``priors.txt``, ``LM_lc_regressors.txt``, ``GP_lc_regressors.txt`` and the
+        ``_rv`` regressor files) into
         ``folder`` (default ``out_folder``): ``osiris.load(input_folder=folder)``
         reads them back. Non-linear functions, limb-darkening laws, supersampling,
         groups and maps are not stored in these files (pass them again, as in juliet)."""
@@ -495,6 +536,12 @@ class load:
         if self.rvs:
             _io.write_data_file(os.path.join(folder, INPUT_FILES['rv']),
                                 {n: (v['t'], v['rv'], v['err']) for n, v in self.rvs.items()})
+            lm = {n: v['X'] for n, v in self.rvs.items() if v['X'].shape[1]}
+            if lm:
+                _io.write_regressor_file(os.path.join(folder, INPUT_FILES['LM_rv']), lm)
+            gp = {n: v['G'] for n, v in self.rvs.items() if 'G' in v}
+            if gp:
+                _io.write_regressor_file(os.path.join(folder, INPUT_FILES['GP_rv']), gp)
         _io.write_prior_file(os.path.join(folder, INPUT_FILES['priors']), self.priors)
 
     # ------------------------------------------------------------------

@@ -61,10 +61,25 @@ __all__ = ['JaxModel']
 _LOG2PI = np.log(2. * np.pi)
 # variance of padded points in GP likelihoods of batched fits (relative flux^2): they decouple
 _PAD_VARIANCE = 1e20
-_UNSUPPORTED = (('dt', 'TTVs (dt_ priors)'), ('T', 'TTVs (T_ priors)'), ('p1', 'catwoman transits'),
+_UNSUPPORTED = (('p1', 'catwoman transits'),
                 ('p2', 'catwoman transits'), ('phi', 'catwoman transits'),
                 ('aglambert', 'Lambertian phase curves'), ('singlescat', 'kelp phase curves'),
                 ('cml11', 'kelp phase curves'), ('agkelp', 'kelp phase curves'))
+
+
+def _extra_function(f):
+    """``extra_loglikelihood`` as a function: ``f`` itself, or juliet's
+    ``{'loglikelihood': f}``."""
+    if f is None:
+        return None
+    if isinstance(f, dict):
+        if 'loglikelihood' not in f:
+            raise ValueError("extra_loglikelihood: give a function, or juliet's dict "
+                             "{'loglikelihood': function}.")
+        f = f['loglikelihood']
+    if not callable(f):
+        raise TypeError('extra_loglikelihood must be a function of the parameter dict.')
+    return f
 
 
 def _matches(key, prefix, inst):
@@ -128,6 +143,9 @@ class JaxModel:
         ``{planet tag: EclipseMap or EigenMap (or its spec dict)}``: planets with a map,
         used for every dataset that its priors (``pix<k>_<tag>[_...]``, or
         ``fmap_<tag>[_...]``) apply to.
+    extra_loglikelihood : function or dict or None
+        ``f(parameters) -> scalar`` (``jax.numpy``) added to the log-likelihood, or
+        juliet's ``{'loglikelihood': f}``.
     strict : bool
         Raise :class:`~osiris.priors.MissingPriorError` for missing priors (default).
         ``False`` records them in ``missing`` and ``problems`` instead (the model
@@ -136,7 +154,8 @@ class JaxModel:
 
     def __init__(self, data, priors, ld_laws='quadratic', non_linear=None,
                  supersample=None, aliases=None, pl=0., pu=1., ecclim=1., light_travel_delay=False,
-                 stellar_radius=None, rvs=None, ta=None, maps=None, strict=True):
+                 stellar_radius=None, rvs=None, ta=None, maps=None, extra_loglikelihood=None,
+                 strict=True):
         self.light_travel_delay = bool(light_travel_delay)
         if self.light_travel_delay and stellar_radius is None:
             raise ValueError('light_travel_delay needs stellar_radius (R*/Rsun), as in juliet.')
@@ -153,7 +172,9 @@ class JaxModel:
         self.pl, self.pu, self.ecclim = float(pl), float(pu), float(ecclim)
         self.non_linear = dict(non_linear or {})
         self.supersample = dict(supersample or {})
+        self.extra_loglikelihood = _extra_function(extra_loglikelihood)
         self._check_supported()
+        self.ttv = self._ttv_setup()
         self.planets = self._planet_numbering()
         laws = self._ld_laws(ld_laws)
         self._single = laws.pop('__single__', False)
@@ -186,7 +207,8 @@ class JaxModel:
               for n, v in fit.non_linear.items()}
         return cls(fit.data if data is None else data, fit.priors, ld_laws=fit._ld_string(),
                    non_linear=nl, supersample=fit.supersample, aliases=fit.aliases,
-                   rvs=getattr(fit, 'rvs', None), maps=getattr(fit, 'planet_maps', None), **options)
+                   rvs=getattr(fit, 'rvs', None), maps=getattr(fit, 'planet_maps', None),
+                   extra_loglikelihood=getattr(fit, 'extra_loglikelihood', None), **options)
 
     def _need(self, name, why, suggestion=None):
         """Record ``name`` as missing (with a suggested prior) unless it has a prior."""
@@ -194,10 +216,12 @@ class JaxModel:
             self.missing.setdefault(name, (why, suggestion))
 
     def _need_orbit(self, tag, what):
-        """Period, time of transit and eccentricity priors of planet ``tag``."""
+        """Period, time of transit and eccentricity priors of planet ``tag`` (period and
+        time of transit come from the transit times ``T_`` of planets with them)."""
         P = self.priors
-        self._need(f'P_{tag}', f'period of {tag} ({what})')
-        self._need(f't0_{tag}', f'time of transit centre of {tag} ({what})')
+        if self.ttv.get(tag, {}).get('kind') != 'T':
+            self._need(f'P_{tag}', f'period of {tag} ({what})')
+            self._need(f't0_{tag}', f'time of transit centre of {tag} ({what})')
         if f'ecosomega_{tag}' in P or f'esinomega_{tag}' in P:
             self._need(f'ecosomega_{tag}', f'eccentricity of {tag}')
             self._need(f'esinomega_{tag}', f'eccentricity of {tag}')
@@ -223,6 +247,104 @@ class JaxModel:
                 raise NotImplementedError(f'Global juliet models ({k}) are not available in osiris '
                                           '(give each instrument its own GP; hyperparameters '
                                           'can be shared by naming several instruments).')
+
+    def _ttv_setup(self):
+        """Transit-timing variations (juliet): ``dt_p<i>_<inst>_<n>`` shifts transit ``n``
+        of planet ``p<i>`` in dataset ``inst`` from ``t0 + n P``; ``T_p<i>_<inst>_<n>`` is
+        its time, with ``P`` and ``t0`` the least-squares line through all the ``T``'s of the
+        planet. Returns ``{tag: {'kind': 'dt' or 'T', 'entries': [(inst, n, name)]}}``."""
+        out = {}
+        for k in self.priors:
+            parts = k.split('_')
+            if parts[0] not in ('dt', 'T') or len(parts) < 4 or not re.fullmatch(r'p\d+', parts[1]):
+                continue
+            try:
+                n = int(parts[-1])
+            except ValueError:
+                raise ValueError(f'TTV prior {k}: the last part must be the transit number '
+                                 f'({parts[0]}_{parts[1]}_<instrument>_<n>).') from None
+            tag, inst = parts[1], '_'.join(parts[2:-1])
+            e = out.setdefault(tag, dict(kind=parts[0], entries=[]))
+            if e['kind'] != parts[0]:
+                raise ValueError(f'Planet {tag} has dt_ and T_ priors: use one TTV parametrisation '
+                                 'per planet (as juliet).')
+            e['entries'].append((inst, n, k))
+        for tag, e in out.items():
+            if e['kind'] != 'T':
+                continue
+            given = [k for k in (f'P_{tag}', f't0_{tag}') if k in self.priors]
+            if given:
+                raise ValueError(f'Planet {tag} has T_ priors (transit times) and {given}: with T_ '
+                                 'priors the period and time of transit are the least-squares line '
+                                 'through the transit times; remove those priors (or use dt_ priors).')
+            ns = np.array([n for _, n, _ in e['entries']], float)
+            if np.unique(ns).size < 2:
+                raise ValueError(f'Planet {tag}: T_ priors of at least two different transits are '
+                                 'needed to define its period.')
+        if out and self.maps:
+            raise NotImplementedError('TTVs of fits with planet maps are not available in osiris.')
+        if out and self.light_travel_delay:
+            raise NotImplementedError('TTVs with light_travel_delay=True are not available in osiris.')
+        return out
+
+    def _derived(self, pv):
+        """Parameters that follow from others: ``P_`` and ``t0_`` of planets with ``T_``
+        priors (juliet's least-squares line through the transit times)."""
+        out = {}
+        for tag, e in self.ttv.items():
+            if e['kind'] != 'T':
+                continue
+            ns = jnp.array([float(n) for _, n, _ in e['entries']])
+            T = jnp.stack([jnp.asarray(pv[k], float) for _, _, k in e['entries']])
+            # juliet's slope (<nT> - <n><T>) / (<n^2> - <n>^2), centred: the same line without
+            # the cancellation of products of times near 2.46e6 d
+            X, Y = ns.mean(), T.mean(axis=0)
+            dn = (ns - X).reshape((-1,) + (1,) * (T.ndim - 1))
+            P = jnp.sum(dn * (T - Y), axis=0) / jnp.sum((ns - X) ** 2)
+            out[f'P_{tag}'], out[f't0_{tag}'] = P, Y - P * X
+        return out
+
+    def derived_samples(self, post):
+        """Derived parameters of posterior samples (``{name: array}``, with fixed values
+        from the priors), as juliet adds them to its posteriors: the transit times
+        ``T_p<i>_<inst>_<n> = t0 + n P + dt`` of ``dt_`` priors, and ``P_`` and ``t0_`` of
+        ``T_`` priors."""
+        def get(k):
+            if k in post:
+                return np.asarray(post[k], float)
+            return np.asarray(prior_centre(self.priors[k]), float)
+
+        out = {}
+        for tag, e in self.ttv.items():
+            if e['kind'] == 'dt':
+                P, t0 = get(f'P_{tag}'), get(f't0_{tag}')
+                for inst, n, k in e['entries']:
+                    out[f'T_{tag}_{inst}_{n}'] = t0 + n * P + get(k)
+            else:
+                d = self._derived({k: get(k) for _, _, k in e['entries']})
+                out.update({k: np.asarray(v) for k, v in d.items()})
+        return out
+
+    def _ttv_shift(self, pv, inst, tag, t):
+        """Time shifts of the points of dataset ``inst`` for planet ``tag`` (zeros
+        without TTVs): juliet moves the points within ``P/4`` of each transit by its ``dt``
+        (in the order of the priors; the last applies where windows overlap)."""
+        e = self.ttv.get(tag)
+        shift = jnp.zeros_like(t)
+        if e is None:
+            return shift
+        P, t0 = pv[f'P_{tag}'], pv[f't0_{tag}']
+        for i, n, k in e['entries']:
+            if i != inst:
+                continue
+            if e['kind'] == 'dt':
+                dt = pv[k]
+                tc = t0 + n * P + dt
+            else:
+                tc = pv[k]
+                dt = tc - (t0 + n * P)
+            shift = jnp.where(jnp.abs(t - tc) < P / 4., dt, shift)
+        return shift
 
     def _planet_numbering(self, heads=('r1', 'b')):
         """Planets as juliet numbers them: the numbers of the ``b_p<n>`` / ``r1_p<n>`` priors
@@ -307,6 +429,7 @@ class JaxModel:
             for i in self.planets:
                 tag = f'p{i}'
                 pp = dict(n=i, tag=tag, P=f'P_{tag}', t0=f't0_{tag}')
+                pp['ttv'] = any(e[0] == inst for e in self.ttv.get(tag, {}).get('entries', ()))
                 pp['ecc'] = self._need_orbit(tag, f'light curve of {inst}')
                 pp['efficient'] = f'r1_{tag}' in P
                 if pp['efficient']:
@@ -362,22 +485,7 @@ class JaxModel:
         self._need(cfg['mdilution'], f'dilution of {inst} (fixed 1: no dilution)', nuis['mdilution'])
         self._need(cfg['mflux'], f'flux offset of {inst}', nuis['mflux'])
         self._need(cfg['sigma_w'], f'jitter of {inst}, ppm', nuis['sigma_w'])
-        # linear model: one theta<i> per column of the regressors
-        X = d.get('X')
-        ncol = 0 if X is None else (1 if np.ndim(X) == 1 else int(np.shape(X)[1]))
-        thetas = {}
-        for k in P:
-            vec = k.split('_')
-            if k[:5] == 'theta' and inst in vec and vec[0][5:].isdigit():
-                thetas[int(vec[0][5:])] = k
-        extra = sorted(i for i in thetas if i >= ncol)
-        if extra:
-            self.problems.append(f'{inst}: priors {[thetas[i] for i in extra]} but {ncol} linear '
-                                 'regressor(s) (theta0 ... are their coefficients).')
-        cfg['theta'] = [thetas.get(i, f'theta{i}_{inst}') for i in range(ncol)]
-        for i in range(ncol):
-            if i not in thetas:
-                self._need(f'theta{i}_{inst}', f'linear regressor {i} of {inst}', nuis['theta'])
+        cfg['theta'] = self._theta_config(inst, d.get('X'))
         terms, problems = ramp_terms(P, inst)
         self.problems += problems
         cfg['ramp'] = [k for term in terms for k in term]
@@ -390,28 +498,51 @@ class JaxModel:
         # without your function, the neutral non-linear term is a factor 1
         cfg['multiplicative'] = True if cfg['non_linear'] is None else bool(cfg['non_linear']['multiplicative'])
         cfg['supersample'] = self.supersample.get(inst)
-        cfg['gp'], cfg['gp_params'] = None, {}
         self._gp_config(inst, cfg, d)
         return cfg
 
-    def _gp_config(self, inst, cfg, d):
-        """GP kernel of a dataset; missing GP priors are recorded."""
+    def _theta_config(self, inst, X):
+        """Names of the linear-model coefficients of an instrument: one ``theta<i>`` per
+        column of its regressors ``X`` (juliet's names, shared ones included)."""
+        ncol = 0 if X is None else (1 if np.ndim(X) == 1 else int(np.shape(X)[1]))
+        thetas = {}
+        for k in self.priors:
+            vec = k.split('_')
+            if k[:5] == 'theta' and inst in vec and vec[0][5:].isdigit():
+                thetas[int(vec[0][5:])] = k
+        extra = sorted(i for i in thetas if i >= ncol)
+        if extra:
+            self.problems.append(f'{inst}: priors {[thetas[i] for i in extra]} but {ncol} linear '
+                                 'regressor(s) (theta0 ... are their coefficients).')
+        for i in range(ncol):
+            if i not in thetas:
+                self._need(f'theta{i}_{inst}', f'linear regressor {i} of {inst}',
+                           DEFAULT_NUISANCE['theta'])
+        return [thetas.get(i, f'theta{i}_{inst}') for i in range(ncol)]
+
+    def _gp_config(self, inst, cfg, d, kind='lc', amp=None):
+        """GP kernel of an instrument (``kind``: ``'lc'`` or ``'rv'``); missing GP priors
+        are recorded. ``amp``: suggested prior of a GP amplitude."""
+        cfg['gp'], cfg['gp_params'] = None, {}
+        # juliet's sigma_factor: the george amplitudes of light curves are in ppm
+        cfg['gp_scale'] = 1e-6 if kind == 'lc' else 1.
         G = d.get('G')
         found = {}
         for k in self.priors:
             vec = k.split('_')
             if vec[0] == 'GP' and len(vec) > 2 and inst in vec[2:]:
                 found.setdefault(vec[1], k)
+        what = 'Dataset' if kind == 'lc' else 'RV instrument'
         if G is None:
             if found:
-                raise ValueError(f'Dataset {inst}: GP priors {sorted(found.values())} but no GP '
-                                 'regressor (GP_regressors_lc).')
+                raise ValueError(f'{what} {inst}: GP priors {sorted(found.values())} but no GP '
+                                 f'regressor (GP_regressors_{kind}).')
             return
         G = np.asarray(G, float)
         nx = G.shape[1] if G.ndim == 2 else 1
         if not found:
             if nx == 1:
-                for v, pr in _gp_defaults('matern', G).items():
+                for v, pr in _gp_defaults('matern', G, amp).items():
                     self._need(f'GP_{v}_{inst}', f'GP of {inst} (a Matern-3/2 kernel as an example; '
                                'the names of the GP priors choose the kernel)', pr)
             else:
@@ -464,14 +595,27 @@ class JaxModel:
     def _check_functions(self):
         """Call every non-linear function once at the prior centres: parameters without
         priors are recorded, wrong output shapes raise."""
-        if not self.non_linear:
+        if not self.non_linear and self.extra_loglikelihood is None:
             return
         pv = {k: prior_centre(p) for k, p in self.priors.items()}
         pv.update({a: pv[k] for a, k in self.aliases.items() if k in pv})
+        pv.update(self._derived({k: jnp.asarray(v) for k, v in pv.items()}))
+        if self.extra_loglikelihood is not None:
+            try:
+                r = np.asarray(self.extra_loglikelihood(pv))
+            except KeyError as exc:
+                self._need(str(exc.args[0]), 'used by extra_loglikelihood')
+            except Exception:                  # e.g. NumPy-only code: reported when traced
+                pass
+            else:
+                if r.shape != ():
+                    raise ValueError(f'extra_loglikelihood returned shape {r.shape}; it must return '
+                                     'a scalar.')
         for n, nl in self.non_linear.items():
-            if n not in self.data:
+            d = self.data.get(n) or self.rv_data.get(n)
+            if d is None:
                 continue
-            x = np.asarray(self.data[n]['N'])
+            x = np.asarray(d['N'])
             try:
                 r = np.asarray(nl['function'](x, pv))
             except KeyError as exc:
@@ -479,7 +623,7 @@ class JaxModel:
                 continue
             except Exception:                  # e.g. NumPy-only code: reported when traced
                 continue
-            npts = int(self.data[n]['t'].size)
+            npts = int(d['t'].size)
             if r.shape not in ((), (npts,)):
                 raise ValueError(f'The non-linear function of {n} returned shape {r.shape} for '
                                  f'{npts} points.')
@@ -562,6 +706,7 @@ class JaxModel:
         M = jnp.ones_like(t)
         lcs = []
         valid = jnp.asarray(True)
+        t_in, tt_in = t, tt
         if cfg['planets']:
             u = None
             if cfg['law'] is not None and (cfg['transit'] or cfg['traneclipse'] or cfg['map']):
@@ -572,6 +717,11 @@ class JaxModel:
                 if last_P is not None:
                     valid = valid & (P > last_P)
                 last_P = P
+                t, tt = t_in, tt_in
+                if pp['ttv']:
+                    shift = self._ttv_shift(pv, inst, pp['tag'], t_in)
+                    t = t_in - shift
+                    tt = t if tt_in.ndim == 1 else tt_in - shift[:, None]
                 wr = jnp.radians(w)
                 cosi = (b / a) * (1. + ecc * jnp.sin(wr)) / (1. - ecc ** 2)
                 valid = valid & (ecc <= self.ecclim) & ~((b > 1. + p) | (cosi >= 1.))
@@ -760,11 +910,14 @@ class JaxModel:
 
     def function(self, pv, inst, x):
         """Your non-linear function of a dataset for the regressor ``x`` (None without one)."""
-        nl = self.config[inst]['non_linear']
+        nl = self.instrument_config(inst)['non_linear']
         if nl is None:
             return None
-        q = dict(pv, **{a: pv[k] for a, k in self.aliases.items() if k in pv}) if self.aliases else pv
-        return jnp.asarray(nl['function'](x, q))
+        return jnp.asarray(nl['function'](x, self._with_aliases(pv)))
+
+    def _with_aliases(self, pv):
+        """``pv`` with the group names of shared parameters (``q1_TESS`` for ``q1_T1_T2``)."""
+        return dict(pv, **{a: pv[k] for a, k in self.aliases.items() if k in pv}) if self.aliases else pv
 
     def _non_linear(self, pv, inst, d):
         """``(ramp, function)`` of a dataset at its data (each None if absent)."""
@@ -777,40 +930,57 @@ class JaxModel:
     def params(self, x, fixed=None):
         """Parameter dict (free values ``x`` and the fixed ones; ``fixed``: ``{name: value}``
         replacing the model's fixed values)."""
-        return self.prior_set.as_dict(x, fixed)
+        pv = self.prior_set.as_dict(x, fixed)
+        if self.ttv:
+            pv.update(self._derived(pv))
+        return pv
 
     def relabel(self, x, fixed=None):
         """Draws ``x`` (``(..., ndim)`` parameter values) with interchangeable GP terms put
         in a fixed order (:func:`.gp.relabel`: two SHOs with ``rho1 < rho2``); the model and
         likelihood of every draw are unchanged. ``fixed``: fixed values (batched fits)."""
         fx = dict(self.prior_set.fixed, **(fixed or {}))
-        for n in self.names:
-            cfg = self.config[n]
+        for n in self.names + self.rv_names:
+            cfg = self.instrument_config(n)
             if cfg['gp'] is not None:
                 x = _gp.relabel(cfg['gp'], cfg['gp_params'], self.prior_set.free, fx, x)
         return x
 
+    def instrument_config(self, inst):
+        """Configuration of a light-curve dataset or an RV instrument."""
+        if inst in self.config:
+            return self.config[inst]
+        if inst in self.rv_inst_config:
+            return self.rv_inst_config[inst]
+        raise KeyError(f'No instrument {inst!r} in this model.')
+
     def _gp(self, pv, inst, d, variance):
-        """tinygp GaussianProcess of a dataset (None without a GP)."""
-        cfg = self.config[inst]
+        """tinygp GaussianProcess of an instrument (None without a GP)."""
+        cfg = self.instrument_config(inst)
         if cfg['gp'] is None:
             return None
         from tinygp import GaussianProcess
         p = {v: pv[k] for v, k in cfg['gp_params'].items()}
-        kern = _gp.build_kernel(cfg['gp'], p)
+        kern = _gp.build_kernel(cfg['gp'], p, cfg['gp_scale'])
         X = _gp.scale_input(cfg['gp'], p, d['G'])
         return GaussianProcess(kern, X, diag=variance)
 
     def gp_prediction(self, pv, inst, data=None, comp=None):
         """GP mean at the data given the residuals of the deterministic model (juliet's
-        ``GP.predict(residuals, X)``); zeros without a GP."""
-        d = self.data[inst] if data is None else data
-        c = self.components(pv, inst, d) if comp is None else comp
+        ``GP.predict(residuals, X)``) of a light-curve dataset or an RV instrument; zeros
+        without a GP."""
+        rv = inst in self.rv_inst_config
+        if rv:
+            d = self.rv_data[inst] if data is None else data
+            c = self.rv_components(pv, inst, d) if comp is None else comp
+        else:
+            d = self.data[inst] if data is None else data
+            c = self.components(pv, inst, d) if comp is None else comp
         gp = self._gp(pv, inst, d, c['variance'])
         if gp is None:
             return jnp.zeros_like(d['t'])
         # K (K + D)^-1 r = r - D (K + D)^-1 r (tinygp 0.3.1 cannot condition sums of quasisep kernels)
-        r = d['y'] - c['model']
+        r = d['rv' if rv else 'y'] - c['model']
         a = gp.solver.solve_triangular(gp.solver.solve_triangular(r), transpose=True)
         return r - c['variance'] * a
 
@@ -821,9 +991,9 @@ class JaxModel:
         at the parameters ``pv``. ``X`` must be sorted for the celerite kernels.
         ``std=False``: the mean alone."""
         from tinygp import GaussianProcess
-        cfg = self.config[inst]
+        cfg = self.instrument_config(inst)
         p = {v: pv[k] for v, k in cfg['gp_params'].items()}
-        kern = _gp.build_kernel(cfg['gp'], p)
+        kern = _gp.build_kernel(cfg['gp'], p, cfg['gp_scale'])
         Xs = _gp.scale_input(cfg['gp'], p, jnp.asarray(X, float))
         Xp = _gp.scale_input(cfg['gp'], p, jnp.asarray(X_pred, float))
         gp = GaussianProcess(kern, Xs, diag=variance)
@@ -874,8 +1044,26 @@ class JaxModel:
             for n in self.rv_names:
                 c = self.rv_components(pv, n, rd[n])
                 r = rd[n]['rv'] - c['model']
-                ll = ll - 0.5 * (r.size * _LOG2PI + jnp.sum(jnp.log(c['variance']) + r ** 2 / c['variance']))
+                var = c['variance']
+                m = rd[n].get('mask')              # padded points of batched fits, as for light curves
+                if m is not None:
+                    m = m > 0.5
+                    r = jnp.where(m, r, 0.)
+                    var = jnp.where(m, var, _PAD_VARIANCE) if self.rv_inst_config[n]['gp'] is not None else var
+                gp = self._gp(pv, n, rd[n], var)
+                if gp is None:
+                    terms = jnp.log(var) + r ** 2 / var
+                    if m is None:
+                        ll = ll - 0.5 * (r.size * _LOG2PI + jnp.sum(terms))
+                    else:
+                        ll = ll - 0.5 * (jnp.sum(m) * _LOG2PI + jnp.sum(jnp.where(m, terms, 0.)))
+                else:
+                    ll = ll + gp.log_probability(r)
+                    if m is not None:
+                        ll = ll + 0.5 * jnp.sum(~m) * (_LOG2PI + np.log(_PAD_VARIANCE))
                 valid = valid & c['valid']
+        if self.extra_loglikelihood is not None:
+            ll = ll + jnp.asarray(self.extra_loglikelihood(self._with_aliases(pv)), float)
         ll = jnp.where(valid, ll, -jnp.inf)
         return jnp.where(jnp.isnan(ll), -jnp.inf, ll)
 
@@ -884,16 +1072,40 @@ class JaxModel:
     # ------------------------------------------------------------------
     def _rv_setup(self, rvs, ta):
         self.rv_names = list(rvs)
-        self.rv_data = {n: {k: jnp.asarray(v[k], float) for k in ('t', 'rv', 'err')} for n, v in rvs.items()}
+        both = set(self.rv_names) & set(self.names)
+        if both:
+            raise ValueError(f'Instruments {sorted(both)} have light curves and radial velocities: '
+                             'use different names.')
         self.rv_planets = self._planet_numbering(('K',)) if rvs else []
         P = self.priors
         if rvs and not self.rv_planets:
             self._need('K_p1', 'semi-amplitude of planet p1: radial velocities need K_p<n> priors')
-        for k in P:
-            vec = k.split('_')
-            if vec[0] in ('GP', 'theta') and any(n in vec for n in self.rv_names):
-                raise NotImplementedError(f'GPs and linear models on radial velocities ({k}) are not '
-                                          'available yet in osiris.')
+        self.rv_data, self.rv_inst_config = {}, {}
+        for n, v in rvs.items():
+            d = {k: jnp.asarray(v[k], float) for k in ('t', 'rv', 'err')}
+            mu, sw = _rv_defaults(v['rv'], v['err'])
+            cfg = {}
+            # offsets and jitters: mu_<inst>, sigma_w_<inst> (juliet), or names of several instruments
+            cfg['mu'] = next((k for k in reversed(list(P)) if k.split('_')[0] == 'mu' and n in k.split('_')[1:]),
+                             f'mu_{n}')
+            cfg['sigma_w'] = 'sigma_w_' + (_dataset_suffix(P, 'sigma_w', n, skip=2) or n)
+            self._need(cfg['mu'], f'RV offset of {n}', mu)
+            self._need(cfg['sigma_w'], f'RV jitter of {n} (units of the RVs)', sw)
+            X = v.get('X')
+            X = np.zeros((d['t'].size, 0)) if X is None else np.asarray(X, float)
+            X = X[:, None] if X.ndim == 1 else X
+            d['X'] = jnp.asarray(X)
+            cfg['theta'] = self._theta_config(n, X)
+            cfg['non_linear'] = self.non_linear.get(n)
+            cfg['multiplicative'] = bool(cfg['non_linear'] and cfg['non_linear']['multiplicative'])
+            if cfg['non_linear'] is not None:
+                d['N'] = jnp.asarray(np.asarray(v['N'] if v.get('N') is not None else v['t'], float))
+            self._gp_config(n, cfg, v, kind='rv', amp=sw)
+            if cfg['gp'] is not None:
+                G = np.asarray(v['G'], float)
+                _gp.check_sorted(cfg['gp'], G, n)
+                d['G'] = jnp.asarray(G)
+            self.rv_data[n], self.rv_inst_config[n] = d, cfg
         self.rv_config = []
         for i in self.rv_planets:
             tag = f'p{i}'
@@ -910,10 +1122,6 @@ class JaxModel:
             tr = np.concatenate([np.asarray(v['t'], float) for v in rvs.values()])
             ta = 0.5 * (tr.min() + tr.max())
         self.ta = None if ta is None else float(ta)
-        for n, v in rvs.items():
-            mu, sw = _rv_defaults(v['rv'], v['err'])
-            self._need(f'mu_{n}', f'RV offset of {n}', mu)
-            self._need(f'sigma_w_{n}', f'RV jitter of {n} (units of the RVs)', sw)
 
     def rv_parts(self, pv, t):
         """RV model parts at times ``t``: ``planets`` (the Keplerian of each planet),
@@ -946,15 +1154,30 @@ class JaxModel:
         return dict(planets=planets, trend=trend, valid=valid)
 
     def rv_components(self, pv, inst, data=None):
-        """RV model of one instrument: ``model`` (offset + trend + Keplerians), ``variance``,
-        ``valid`` (juliet: periods increasing with the planet number, e <= ecclim)."""
+        """RV model of one instrument: ``model`` (the deterministic model: offset + trend +
+        Keplerians + linear model, then plus or times the non-linear function),
+        ``linear`` (zeros without one), ``function`` (with a non-linear function), ``variance``
+        (``err^2 + sigma_w^2``), ``valid`` (juliet: periods increasing with the planet
+        number, e <= ecclim). A GP is not included (:meth:`gp_prediction`)."""
         d = self.rv_data[inst] if data is None else data
+        cfg = self.rv_inst_config[inst]
         r = self.rv_parts(pv, d['t'])
-        m = r['trend'] + pv[f'mu_{inst}']
+        m = r['trend'] + pv[cfg['mu']]
         for k in r['planets']:
             m = m + k
-        var = d['err'] ** 2 + pv[f'sigma_w_{inst}'] ** 2
-        return dict(model=m, variance=var, valid=r['valid'])
+        linear = jnp.zeros_like(d['t'])
+        if cfg['theta']:
+            linear = d['X'] @ jnp.stack([pv[k] for k in cfg['theta']])
+        model = m + linear
+        f = None
+        if cfg['non_linear'] is not None:
+            f = jnp.broadcast_to(self.function(pv, inst, d['N']), d['t'].shape)
+            model = model * f if cfg['multiplicative'] else model + f
+        var = d['err'] ** 2 + pv[cfg['sigma_w']] ** 2
+        out = dict(model=model, linear=linear, variance=var, valid=r['valid'])
+        if f is not None:
+            out['function'] = f
+        return out
 
     def log_likelihood(self, x, data=None):
         """Log-likelihood of the free parameter values ``x`` (juliet's order: ``prior_set.free``)."""

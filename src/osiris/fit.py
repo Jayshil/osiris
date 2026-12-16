@@ -28,6 +28,7 @@ import warnings
 import numpy as np
 
 from .load import INPUT_FILES, load as _load
+from .mapfit import MapFit
 from .priors import lognormal_mean_sd
 from .samplers import SAMPLERS, check_run, sampler_name
 from .utils import b_to_inc, p2p_sigma, phase_curve_quantities, red_noise_beta, rho_to_ar
@@ -68,7 +69,7 @@ def _jsonable(v):
     return repr(v)
 
 
-class fit:
+class fit(MapFit):
     """A finished fit: posterior draws, models and result methods.
 
     Made by :meth:`osiris.load.fit` or :meth:`fit.load`.
@@ -89,6 +90,16 @@ class fit:
     """
 
     def __init__(self, dataset, sampler='blackjax-nuts', overwrite=False, **options):
+        res = self._prepare(dataset, sampler, overwrite, options)
+        new = res is None
+        if new:
+            from .samplers import run_sampler
+            res = run_sampler(self.model, self.sampler, checkpoint=self.out_folder, **self.options)
+        self._finish(res, new)
+
+    def _prepare(self, dataset, sampler, overwrite, options):
+        """Everything before sampling: options, model, folder and inputs. Returns the
+        results of an identical finished fit in ``out_folder``, or None."""
         name = sampler_name(sampler)
         if name is None:
             raise ValueError(f'Unknown sampler {sampler!r} (available: {list(SAMPLERS)}).')
@@ -104,38 +115,25 @@ class fit:
             tr = np.concatenate([v['t'] for v in dataset.rvs.values()])
             model_opts['ta'] = float(0.5 * (tr.min() + tr.max()))     # decision D6
         model_opts = {k: v for k, v in model_opts.items() if v is not None}
-        # errors (unknown options, missing priors, unsupported maps) before the folder is touched
+        # errors (unknown options, missing priors) before the folder is touched
         _, full = check_run(name, options)
-        self._check_maps(dataset)
-        model = dataset.model(**model_opts)
-        self.dataset, self.model, self.sampler, self.record = dataset, model, name, None
+        self.dataset, self.sampler, self.record = dataset, name, None
         self.out_folder, self.verbose = dataset.out_folder, dataset.verbose
         self.model_options = model_opts
         self.options = options
         fingerprint = dataset.fingerprint(model_opts)
+        self._setup_eigenmaps(model_opts, fingerprint)      # the eigenmaps are part of the model
+        self.model = dataset.model(**model_opts)
         res = None
         if self.out_folder is not None:
             self._check_folder(overwrite, fingerprint)
             self._write_inputs(fingerprint)
             res = self._existing_results(full)
-        new = res is None
-        if new:
-            from .samplers import run_sampler
-            res = run_sampler(model, name, checkpoint=self.out_folder, **options)
-        self._finish(res, new)
+        return res
 
     # ------------------------------------------------------------------
     # Folder
     # ------------------------------------------------------------------
-    @staticmethod
-    def _check_maps(dataset):
-        from .maps import EigenMap
-        for k, m in dataset.planet_maps.items():
-            if isinstance(m, EigenMap) or getattr(m, 'positive', None) == 'reject':
-                raise NotImplementedError(f'planet_map {k}: eigenmaps and maps with positive=\'reject\' '
-                                          'are not available yet in osiris (use EclipseMap with '
-                                          "positive='pixels', 'grid' or 'none').")
-
     def _check_folder(self, overwrite, fingerprint):
         """Refuse a folder that holds a different fit; ``overwrite=True`` removes every
         osiris file of an earlier fit."""
@@ -168,8 +166,9 @@ class fit:
                     arrays[f'{n}__{k}'] = np.asarray(d[k])
             arrays[f'{n}__index'] = ds.index_lc[n]
         for n, v in ds.rvs.items():
-            for k in ('t', 'rv', 'err'):
-                arrays[f'rv:{n}__{k}'] = np.asarray(v[k])
+            for k in ('t', 'rv', 'err', 'X', 'G', 'N'):
+                if v.get(k) is not None:
+                    arrays[f'rv:{n}__{k}'] = np.asarray(v[k])
             arrays[f'rv:{n}__index'] = ds.index_rv[n]
         np.savez(os.path.join(self.out_folder, 'inputs.npz'), **arrays)
         pri = {k: dict(distribution=p['distribution'],
@@ -188,11 +187,15 @@ class fit:
                                        multiplicative=nl['multiplicative'],
                                        regressor='time' if nl['regressor'] is None else 'array')
                                for n, nl in ds.non_linear.items()},
+                   extra_loglikelihood=None if getattr(ds, 'extra_loglikelihood', None) is None else
+                   dict(zip(('function', 'source'), _describe_function(ds.extra_loglikelihood))),
                    lc={n: dict(n_fit=int(d['t'].size), linear=int(d['X'].shape[1]), gp='G' in d,
                                lm_stats=ds.lm_stats[n].tolist() if n in ds.lm_stats else None,
                                model=ds.models[n])
                        for n, d in ds.data.items()},
-                   rv={n: dict(n_fit=int(v['t'].size)) for n, v in ds.rvs.items()})
+                   rv={n: dict(n_fit=int(v['t'].size), linear=int(v['X'].shape[1]), gp='G' in v,
+                               lm_stats=ds.lm_stats[n].tolist() if n in ds.lm_stats else None)
+                       for n, v in ds.rvs.items()})
         with open(os.path.join(self.out_folder, RECORD), 'w') as f:
             json.dump(rec, f, indent=1, default=_jsonable)
         self.record = rec
@@ -216,6 +219,7 @@ class fit:
         return None
 
     def _finish(self, res, new):
+        self._apply_positivity(res)           # positive='reject' maps: drop negative maps (once)
         self.results = res
         self._evaluator = None
         self._map_cache = None
@@ -250,18 +254,19 @@ class fit:
             head.append(f'# lnZ = {res.lnZ:.4f} +- {res.lnZerr:.4f}')
         with open(os.path.join(self.out_folder, 'posteriors.txt'), 'w') as f:
             f.write('\n'.join(head) + '\n' + posteriors_to_text(
-                dict(res.posteriors['posterior_samples']), self.priors, self.model.pl, self.model.pu))
+                dict(self.posteriors['posterior_samples']), self.priors, self.model.pl, self.model.pu))
 
     # ------------------------------------------------------------------
     # Reloading
     # ------------------------------------------------------------------
     @classmethod
-    def load(cls, out_folder, non_linear_functions=None, verbose=False):
+    def load(cls, out_folder, non_linear_functions=None, extra_loglikelihood=None, verbose=False):
         """Reload a finished fit from its folder (no dataset object needed).
 
         A fit with non-linear functions needs them again
-        (``non_linear_functions={instrument: function}``, or juliet's dicts);
-        only their source is stored, to warn when a function differs.
+        (``non_linear_functions={instrument: function}``, or juliet's dicts), and
+        a fit with an ``extra_loglikelihood`` needs it again; only their source is
+        stored, to warn when a function differs.
         """
         from .models.systematics import _describe_function
         from .results import JaxResults
@@ -291,7 +296,17 @@ class fit:
             if list(_describe_function(f)) != [stored[n]['function'], stored[n]['source']]:
                 warnings.warn(f'The non-linear function of {n} differs from the one that was fitted '
                               f'(see {RECORD}).')
+        from .models.model import _extra_function
+        extra, stored_extra = _extra_function(extra_loglikelihood), rec.get('extra_loglikelihood')
+        if (extra is None) != (stored_extra is None):
+            raise ValueError('This fit ' + ('has an extra_loglikelihood: pass it as fit.load(..., '
+                                            'extra_loglikelihood=f).' if extra is None else
+                                            'has no extra_loglikelihood.'))
+        if extra is not None and list(_describe_function(extra)) != [stored_extra['function'],
+                                                                      stored_extra['source']]:
+            warnings.warn(f'The extra_loglikelihood differs from the one that was fitted (see {RECORD}).')
         ds = _load.__new__(_load)
+        ds.extra_loglikelihood = extra
         ds.verbose, ds.out_folder, ds.input_folder = verbose, folder, None
         ds.priors, ds.aliases = priors, rec.get('aliases') or {}
         ds.groups = rec.get('groups') or {}
@@ -300,8 +315,9 @@ class fit:
         ds.supersample = {k: tuple(v) for k, v in (rec.get('supersample') or {}).items()}
         from .maps import EclipseMap
         ds.planet_maps = {k: EclipseMap.from_spec(v) for k, v in (rec.get('planet_map') or {}).items()}
-        ds.standardise_lm = any(v.get('lm_stats') is not None for v in rec['lc'].values())
-        ds.lm_stats = {n: np.asarray(v['lm_stats']) for n, v in rec['lc'].items()
+        insts = dict(rec['lc'], **(rec.get('rv') or {}))
+        ds.standardise_lm = any(v.get('lm_stats') is not None for v in insts.values())
+        ds.lm_stats = {n: np.asarray(v['lm_stats']) for n, v in insts.items()
                        if v.get('lm_stats') is not None}
         ds.models = {n: v.get('model') for n, v in rec['lc'].items()}
         ds.inames_lc, ds.inames_rv = list(rec['lc']), list(rec.get('rv') or {})
@@ -321,7 +337,8 @@ class fit:
                 else:
                     ds.data[n][q] = z[k]
         ds.non_linear = {n: dict(function=f, multiplicative=stored[n]['multiplicative'],
-                                 regressor=None if stored[n].get('regressor') == 'time' else ds.data[n]['N'])
+                                 regressor=None if stored[n].get('regressor') == 'time'
+                                 else (ds.data.get(n) or ds.rvs[n])['N'])
                          for n, f in given.items()}
         self = cls.__new__(cls)
         self.dataset, self.sampler, self.record = ds, rec['sampler'], rec
@@ -342,8 +359,21 @@ class fit:
     @property
     def posteriors(self):
         """juliet's posterior dict (``posterior_samples``, and ``lnZ``, ``lnZerr`` for
-        nested sampling)."""
-        return self.results.posteriors
+        nested sampling). With TTVs, ``posterior_samples`` also has juliet's derived
+        samples: the transit times ``T_p<i>_<inst>_<n>`` of ``dt_`` priors, ``P_`` and
+        ``t0_`` of ``T_`` priors."""
+        out = self.results.posteriors
+        if self.model.ttv:
+            post = out['posterior_samples']
+            post.update(self.model.derived_samples(post))
+        return out
+
+    def _derived_names(self):
+        """Names of the derived samples in :attr:`posteriors` (TTVs)."""
+        if not self.model.ttv:
+            return set()
+        post = {k: np.zeros(1) for k in self.results.names}
+        return set(self.model.derived_samples(post))
 
     @property
     def evaluator(self):
@@ -383,7 +413,8 @@ class fit:
     def summary(self, save=True):
         """Table of parameters: fitted (median and 68% interval), fixed and derived.
 
-        Derived: transit depth ``(Rp/R*)^2`` and eclipse depth (ppm), ``a/R*``
+        Derived: transit times of ``dt_`` TTV priors, period and time of transit of
+        ``T_`` TTV priors, transit depth ``(Rp/R*)^2`` and eclipse depth (ppm), ``a/R*``
         from ``rho``, the inclination, eccentricity and omega from other
         parametrisations, and for a Cowan & Agol phase curve the nightside
         flux, maximum, minimum and peak-to-peak amplitude (ppm) and the phase
@@ -398,10 +429,11 @@ class fit:
             lo, md, hi = np.percentile(v, [15.865, 50., 84.135])
             return md, hi - md, md - lo
 
+        derived = self._derived_names()
         for k, v in post.items():
             if k in ('unnamed', 'loglike'):
                 continue
-            rows.append((k, *q(np.asarray(v)), 'fitted'))
+            rows.append((k, *q(np.asarray(v)), 'derived' if k in derived else 'fitted'))
         for k, p in self.priors.items():
             if str(p['distribution']).lower() == 'fixed' and k not in post:
                 rows.append((k, float(np.atleast_1d(p['hyperparameters'])[0]), 0., 0., 'fixed'))
@@ -438,6 +470,8 @@ class fit:
         if self.results.lnZ is not None:
             tab.meta['lnZ'], tab.meta['lnZerr'] = float(self.results.lnZ), float(self.results.lnZerr)
         tab.meta['sampler'] = self.sampler
+        if self.results.keep is not None:
+            tab.meta['positive_kept'] = self.results.nkept / self.results.keep.size
         if save and self.out_folder is not None:
             tab.write(os.path.join(self.out_folder, 'summary.ecsv'), overwrite=True)
         return tab
@@ -504,6 +538,12 @@ class fit:
                 rows.append((f'{label}_{pl}' + (f'_{unit}' if unit else ''), *s[k], 'derived'))
         return rows
 
+    def plots(self, N=1000):
+        """Plots of this fit (:class:`osiris.plots.Plots`), with ``N`` posterior draws for
+        the models."""
+        from .plots import Plots
+        return Plots(self, N)
+
     def residuals(self, instrument, nsamples=1000, components=False):
         """Data, median model and residuals of one light-curve instrument, sorted in time.
 
@@ -554,13 +594,21 @@ class fit:
         return tab
 
     def rv_residuals(self, instrument, nsamples=1000):
-        """Radial velocities, median model (offset, trend, Keplerians) and residuals of
-        one RV instrument: ``t``, ``rv``, ``err``, ``model``, ``resid``, ``index``."""
+        """Radial velocities, median model and residuals of one RV instrument, sorted in
+        time: ``t``, ``rv``, ``err``, ``model`` (offset, trend, Keplerians, linear model and
+        the GP prediction), ``resid``, ``index`` (positions in the input arrays); with a GP
+        also ``gp`` (its median prediction)."""
         if instrument not in self.model.rv_names:
             raise ValueError(f'No RV instrument {instrument!r} in this fit ({self.model.rv_names}).')
         t, y, e = self.evaluator.rv_data(instrument)
-        m = self.evaluator.rv(instrument, nsamples=nsamples)
-        return dict(t=t, rv=y, err=e, model=m, resid=y - m, index=self.dataset.index_rv[instrument])
+        c = self.evaluator.rv(instrument, nsamples=nsamples, components=True)
+        m = c['model']
+        i = np.argsort(t, kind='stable')
+        out = dict(t=t[i], rv=y[i], err=e[i], model=m[i], resid=(y - m)[i],
+                   index=np.asarray(self.dataset.index_rv[instrument])[i])
+        if self.model.rv_inst_config[instrument]['gp'] is not None:
+            out['gp'] = c['gp'][i]
+        return out
 
     def rv_noise(self, save=True):
         """Residuals of the radial velocities per instrument (in their unit): number of
@@ -573,8 +621,9 @@ class fit:
         rows = []
         for n in self.model.rv_names:
             r = self.rv_residuals(n)
-            sw = float(np.median(self.values(f'sigma_w_{n}')))
-            rows.append([n, r['t'].size, float(np.median(self.values(f'mu_{n}'))),
+            cfg = self.model.rv_inst_config[n]
+            sw = float(np.median(self.values(cfg['sigma_w'])))
+            rows.append([n, r['t'].size, float(np.median(self.values(cfg['mu']))),
                          np.std(r['resid']), np.median(r['err']), sw,
                          np.mean((r['resid'] / r['err']) ** 2),
                          np.mean(r['resid'] ** 2 / (r['err'] ** 2 + sw ** 2))])
@@ -593,14 +642,33 @@ class fit:
         its diagnostics (``is_pareto_k`` above 0.7: unreliable). Compare it with the
         nested-sampling ``lnZ`` of a ``blackjax-nss`` fit where you can. Saved to
         ``<out_folder>/model_comparison.json``.
+
+        With ``positive='reject'`` maps, ``ln L_max`` is the best positive map and
+        ``lnZ_is`` the evidence with the prior restricted to positive maps
+        (``is_lnZ_restricted - ln is_prior_positive``); ``positive_kept`` is the fraction
+        of the posterior draws kept.
         """
+        import math
         from . import evidence as _ev
-        lnl, _ = _ev.max_loglike(self.model, self.results)
+        accept = penalty = None
+        if self._reject_maps():
+            accept, penalty = self._map_positive, self._map_wall
+        lnl, _ = _ev.max_loglike(self.model, self.results, penalty=penalty, accept=accept)
         out = _ev.bic(self.model, self.results, lnl_max=lnl)
         out['aic'] = 2. * out['k'] - 2. * lnl
         if evidence:
-            r = _ev.importance_lnz(self.model, self.results, **is_kwargs)
+            r = _ev.importance_lnz(self.model, self.results, accept=accept, **is_kwargs)
+            if accept is not None:
+                # restricted evidence / prior mass of positive maps = evidence with the prior
+                # truncated to positive maps
+                fpri, nprior = self._prior_positive_fraction(seed=is_kwargs.get('seed', 0))
+                r['lnZ_restricted'] = r['lnZ']
+                r['lnZ'] = r['lnZ'] - math.log(fpri) if fpri > 0 else float('nan')
+                r['lnZerr'] = math.hypot(r['lnZerr'], math.sqrt((1. - fpri) / max(fpri * nprior, 1e-300)))
+                r['prior_positive'] = fpri
             out.update({f'is_{k}' if k != 'lnZ' else 'lnZ_is': v for k, v in r.items()})
+        if self.results.keep is not None:
+            out['positive_kept'] = self.results.nkept / self.results.keep.size
         if self.results.lnZ is not None:
             out['lnZ_nss'], out['lnZerr_nss'] = float(self.results.lnZ), float(self.results.lnZerr)
         if save and self.out_folder is not None:

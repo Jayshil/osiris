@@ -2,8 +2,9 @@
 
 Orbital geometry (``t14``, ``b_to_inc``, ``inc_to_b``, ``rho_to_ar``), phase
 curves (``cowan_agol``, ``phase_curve_quantities``), time binning (``lcbin``,
-from pycheops), noise (``pipe_mad``, ``p2p_sigma``, ``red_noise_beta``,
-``fake_allan_deviation``) and corner plots.
+from pycheops; ``bin_data`` from juliet), phases (``get_phases``, from juliet),
+noise (``pipe_mad``, ``p2p_sigma``, ``red_noise_beta``, ``fake_allan_deviation``)
+and corner plots.
 
 Ported from jstark ``jstark/fitting/utils.py``, ``p2p_sigma`` from
 ``jstark/extraction/metrics.py`` and ``red_noise_beta`` from
@@ -16,7 +17,7 @@ from astropy.stats import mad_std
 
 __all__ = ['t14', 'b_to_inc', 'inc_to_b', 'rho_to_ar', 'cowan_agol', 'phase_curve_quantities',
            'pipe_mad', 'lcbin', 'rms', 'fake_allan_deviation', 'corner_plot', 'p2p_sigma',
-           'red_noise_beta', 'get_quantiles', 'quantile_band']
+           'red_noise_beta', 'get_quantiles', 'quantile_band', 'get_phases', 'bin_data']
 
 # robust standard deviation from the median absolute deviation (normal distribution)
 MAD_TO_SIGMA = 1.482602218505602
@@ -209,7 +210,8 @@ def lcbin(time, flux, binwidth=0.06859, nmin=4, time0=None,
                 e_bin[i] = 1.25*np.nanmean(abs(flux[j] - f_bin[i]))/np.sqrt(n)
             else:
                 f_bin[i] = np.nanmean(flux[j])
-                e_bin[i] = np.std(flux[j])/np.sqrt(n-1)
+                # one point: no scatter to estimate (pycheops divides 0 by 0 here)
+                e_bin[i] = np.std(flux[j])/np.sqrt(n-1) if n > 1 else np.nan
 
     j = (n_bin >= nmin)
     return t_bin[j], f_bin[j], e_bin[j], n_bin[j]
@@ -455,3 +457,41 @@ def quantile_band(samples, alpha=0.68):
         return 0.5 * (o[up] + o[down]), o[up + side], o[down - side]
     mid = int(n / 2.)
     return o[mid], o[mid + side], o[mid - side]
+
+
+def get_phases(t, P, t0, phmin=0.5):
+    """Orbital phases of the times ``t`` for period ``P`` and transit time ``t0`` (their
+    medians if arrays), in ``[phmin - 1, phmin)``; juliet's ``utils.get_phases``."""
+    P, t0 = np.median(P), np.median(t0)
+    if np.ndim(t) == 0:
+        phase = ((float(t) - t0) / P) % 1
+        return phase - 1. if phase >= 0.5 else phase
+    phase = ((np.asarray(t, float) - t0) / P) % 1
+    phase[phase >= phmin] -= 1.
+    return phase
+
+
+def bin_data(x, y, n_bin, yerr=None, method='median'):
+    """Bins of ``n_bin`` consecutive points: ``(x, y, error)`` (juliet's ``utils.bin_data``,
+    which uses the first ``n_bin - 1`` points of each bin). Without ``yerr`` the error is the
+    standard deviation over sqrt(n); with it, sqrt(sum yerr^2) / n. ``n_bin`` below 2 is
+    taken as 2 (juliet fails with 0 and averages nothing with 1); no points give empty
+    arrays."""
+    x, y = np.asarray(x, float), np.asarray(y, float)
+    if x.size == 0:
+        return np.array([]), np.array([]), np.array([])
+    n_bin = max(2, int(n_bin))
+    if method not in ('median', 'mean'):
+        raise ValueError(f'method {method!r}: "mean" or "median".')
+    avg = np.median if method == 'median' else np.mean
+    xb, yb, eb = [], [], []
+    for i in range(0, len(x), n_bin):
+        s = slice(i, i + n_bin - 1)
+        xb.append(avg(x[s]))
+        yb.append(avg(y[s]))
+        if yerr is None:
+            eb.append(np.sqrt(np.var(y[s])) / np.sqrt(len(y[s])))
+        else:
+            e = np.asarray(yerr, float)[s]
+            eb.append(np.sqrt(np.sum(e ** 2)) / float(len(e)))
+    return np.array(xb), np.array(yb), np.array(eb)

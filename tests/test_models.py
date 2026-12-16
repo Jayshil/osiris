@@ -2,12 +2,10 @@
 synthetic data; priors, kernels, samplers and checkpoints.
 
 Ported from jstark ``jstark/tests/test_jaxfit.py`` (commit 4b13bd2), keeping the numbers
-and tolerances. The inputs of each model come from :class:`_jstark_fit.Fit` (jstark's
-``BroadbandFit`` up to its data preparation) until ``osiris.load`` exists (Phase 1);
-the tests of the fit front end move with it (Phases 1-5).
+and tolerances. Every model is built through the front end, ``osiris.load(...).model()``;
+juliet gets the same arrays and priors (:mod:`_juliet_ref`).
 """
 import os
-import sys
 import warnings
 
 import numpy as np
@@ -16,10 +14,11 @@ import pytest
 import jax
 import jax.numpy as jnp
 
-from osiris.models import JaxModel
+import osiris
 from osiris.distributions import PriorSet
 from osiris.models import planet
-from _jstark_fit import Fit as BroadbandFit, LightCurves
+from osiris.priors import _ramp_defaults
+from _juliet_ref import juliet_model, juliet_values
 
 
 def _juliet():
@@ -29,31 +28,96 @@ def _juliet():
 T0 = 2460000.0
 NDRAW = 40
 
+
 def _lc(t, seed, nch=3, depth=0.01, fp=0., per=3.):
+    """A synthetic light curve: the white light of ``nch`` channels normalised by its
+    median (the numbers of jstark's tests), and two regressors ``dy`` and ``ds``."""
     rng = np.random.default_rng(seed)
     flux = 100. * (1. + rng.normal(0, 3e-4, (t.size, nch)))
     flux *= (1. - depth * (np.abs((t - T0 + 0.5 * per) % per - 0.5 * per) < 0.04))[:, None]
     flux *= (1. + fp * (np.abs((t - T0) % per - 0.5 * per) > 0.04))[:, None]
     err = np.full_like(flux, 0.03)
     regs = {'dy': rng.normal(0, 1, t.size), 'ds': np.cumsum(rng.normal(0, 0.1, t.size))}
-    return LightCurves(t, flux, err, wavelength=np.linspace(1, 2, nch), regressors=regs)
+    return _white_light(t, flux, err, **regs)
 
 
-_JULIET_OPTIONS = (('pl', 0.), ('pu', 1.), ('ecclim', 1.), ('light_travel_delay', False),
-                   ('stellar_radius', None))
+def _white_light(t, flux, err, **regressors):
+    y, e = np.sum(flux, axis=1), np.sqrt(np.sum(err ** 2, axis=1))
+    m = np.median(y)
+    return dict(t=np.asarray(t, float), y=y / m, e=e / m, **regressors)
 
 
-def _juliet_model(bb, modeltype='lc', **options):
+def _regressors(lc, names):
+    """Columns of the named regressors (``time``: centred times)."""
+    names = [names] if isinstance(names, str) else list(names)
+    cols = [lc['t'] - 0.5 * (lc['t'].min() + lc['t'].max()) if r == 'time' else lc[r] for r in names]
+    return cols[0] if len(cols) == 1 else np.column_stack(cols)
+
+
+def _per_lc(value, names):
+    if value is None:
+        return {}
+    return dict(value) if isinstance(value, dict) else {n: value for n in names}
+
+
+def _ramp_priors(lc, inst, nterms=1):
+    """Priors of an exponential ramp (the suggested ones; decision D9 names)."""
+    amp, tau = _ramp_defaults(lc['t'] - lc['t'].min())
+    sfx = [''] if nterms == 1 else [str(k) for k in range(1, nterms + 1)]
+    return {k: v for s in sfx for k, v in ((f'rampamp{s}_{inst}', amp), (f'ramptau{s}_{inst}', tau))}
+
+
+def _load(lcs, priors, tmp_path, linear=None, gp=None, non_linear=None, supersample=None, rvs=None,
+          complete=True, **kw):
+    """``osiris.load`` of synthetic light curves ``{inst: _lc(...)}``.
+
+    ``linear``, ``gp``: regressor names (``'time'``, ``'dy'``, ``'ds'``), for all
+    instruments or ``{inst: names}``; the linear regressors are standardised (as in
+    jstark). ``non_linear``: ``{inst: {'function', 'regressor': names, 'multiplicative'}}``.
+    ``supersample``: ``{inst: (n, exposure time)}``. ``rvs``: ``{inst: (t, rv, err)}``.
+    ``complete``: the missing priors that have a suggestion get it (the nuisance
+    parameters; the tests give all others). ``kw``: other ``load`` options.
+    """
+    names = list(lcs)
+    args = dict(t_lc={n: v['t'] for n, v in lcs.items()}, y_lc={n: v['y'] for n, v in lcs.items()},
+                yerr_lc={n: v['e'] for n, v in lcs.items()}, **kw)
+    lin = {n: _regressors(lcs[n], r) for n, r in _per_lc(linear, names).items() if r}
+    if lin:
+        args.update(linear_regressors_lc=lin, standardise_lm=True)
+    gpr = {n: _regressors(lcs[n], r) for n, r in _per_lc(gp, names).items() if r}
+    if gpr:
+        args['GP_regressors_lc'] = gpr
+    if non_linear:
+        args['non_linear_functions'] = {
+            n: dict(function=v['function'], multiplicative=v.get('multiplicative', False),
+                    regressor=_regressors(lcs[n], v.get('regressor', 'time')))
+            for n, v in non_linear.items()}
+    if supersample:
+        k = list(supersample)
+        args.update(lc_instrument_supersamp=k, lc_n_supersamp=[supersample[n][0] for n in k],
+                    lc_exptime_supersamp=[supersample[n][1] for n in k])
+    if rvs:
+        args.update(t_rv={n: v[0] for n, v in rvs.items()}, y_rv={n: v[1] for n, v in rvs.items()},
+                    yerr_rv={n: v[2] for n, v in rvs.items()})
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        try:
+            ds = osiris.load(priors=priors, **args)
+        except osiris.MissingPriorError as err:
+            if not complete or err.problems or len(err.suggested) < len(err.missing):
+                raise
+            ds = osiris.load(priors=dict(priors, **err.suggested), **args)
+    ds.ref_folder = str(tmp_path)
+    return ds
+
+
+
+def _juliet_model(ds, modeltype='lc', **options):
     _juliet()
-    ds = bb.load_juliet()
-    jfit = sys.modules['juliet.fit']
-    kw = {k: options.get(k, d) for k, d in _JULIET_OPTIONS}
-    if 'ta' in options:
-        kw['ta'] = options['ta']
-    return jfit.model(ds, modeltype=modeltype, log_like_calc=True, **kw)
+    return juliet_model(ds, os.path.join(ds.ref_folder, 'juliet'), modeltype=modeltype, **options)
 
 
-def _compare(bb, tol_model=1e-7, ndraw=NDRAW, seed=1, **options):
+def _compare(ds, tol_model=1e-7, ndraw=NDRAW, seed=1, **options):
     """Compare JAX and juliet at prior draws; returns the largest model difference.
 
     Checked per draw: the same draws are rejected; the full model of every
@@ -62,13 +126,13 @@ def _compare(bb, tol_model=1e-7, ndraw=NDRAW, seed=1, **options):
     difference explains (prior draws can be far from the data, with
     residuals of hundreds of sigma, so the bound is computed, not fixed).
     """
-    jm = JaxModel.from_fit(bb, **options)
-    jl = _juliet_model(bb, **options)
+    jm = ds.model(**options)
+    jl = _juliet_model(ds, **options)
     ps = jm.prior_set
     draws = ps.sample(np.random.default_rng(seed), ndraw)
     worst, nvalid = 0., 0
     for x in draws:
-        pv = {k: float(v) for k, v in ps.as_dict(x).items()}
+        pv = juliet_values(ds, {k: float(v) for k, v in ps.as_dict(x).items()})
         jl.generate(dict(pv))
         ll_j = jl.get_log_likelihood(dict(pv)) if jl.modelOK else -np.inf
         ll_x = float(jm.log_likelihood(x))
@@ -77,7 +141,7 @@ def _compare(bb, tol_model=1e-7, ndraw=NDRAW, seed=1, **options):
             continue
         nvalid += 1
         bound = 1e-6 + 1e-12 * abs(ll_j)
-        for n in bb.names:
+        for n in ds.inames_lc:
             mj = np.asarray(jl.model[n]['deterministic'])
             vj = np.asarray(jl.model[n]['deterministic_variances'])
             c = jm.evaluate(x, n)
@@ -92,7 +156,7 @@ def _compare(bb, tol_model=1e-7, ndraw=NDRAW, seed=1, **options):
     return worst
 
 
-def _compare_accurate_batman(bb, tol=3e-7, ndraw=20, seed=2):
+def _compare_accurate_batman(ds, tol=3e-7, ndraw=20, seed=2):
     """Planet models against batman with an accurate integration step.
 
     juliet's batman models fix their integration step once, at juliet's
@@ -100,23 +164,17 @@ def _compare_accurate_batman(bb, tol=3e-7, ndraw=20, seed=2):
     few ppm elsewhere; batman with ``max_err=0.01`` is the reference here.
     """
     import batman
-    jm = JaxModel.from_fit(bb)
-    jl = _juliet_model(bb)
+    jm = ds.model()
+    jl = _juliet_model(ds)
     ps = jm.prior_set
     for x in ps.sample(np.random.default_rng(seed), ndraw):
-        jl.generate({k: float(v) for k, v in ps.as_dict(x).items()})
+        jl.generate(juliet_values(ds, {k: float(v) for k, v in ps.as_dict(x).items()}))
         if not jl.modelOK:
             continue
-        for n in bb.names:
+        for n in ds.inames_lc:
             prm = jl.model[n]['params']
             ref = batman.TransitModel(prm, np.asarray(jl.times[n]), max_err=0.01).light_curve(prm)
             assert np.max(np.abs(ref - jm.evaluate(x, n)['planet'])) < tol, n
-
-
-def _fit(lcs, priors, tmp_path, **kw):
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore')
-        return BroadbandFit(lcs, priors=priors, out_folder=str(tmp_path), **kw)
 
 
 
@@ -211,8 +269,9 @@ def test_transit_two_visits_linear_and_ramp(tmp_path):
     t1 = T0 + np.linspace(-0.12, 0.12, 300)
     t2 = T0 + 3. + np.linspace(-0.15, 0.1, 250)
     lcs = {'V1': _lc(t1, 1), 'V2': _lc(t2, 2)}
-    bb = _fit(lcs, _transit_priors(['V1', 'V2']), tmp_path, linear={'V1': ['time', 'dy'], 'V2': ['ds']},
-              ramp={'V2': 1})
+    pri = dict(_transit_priors(['V1', 'V2']), **_ramp_priors(lcs['V2'], 'V2'))
+    bb = _load(lcs, pri, tmp_path, linear={'V1': ['time', 'dy'], 'V2': ['ds']})
+    assert bb.model().config['V2']['ramp'] and not bb.model().config['V1']['ramp']
     _compare(bb)
 
 
@@ -226,7 +285,7 @@ def test_transit_rho_eccentric_and_laws(tmp_path):
                 'omega_p1': ('uniform', [0., 360.]), 'u1_V3': ('uniform', [0.3, 0.6]),
                 'u2_V3': ('uniform', [0.4, 0.8])})
     # V2: square-root law (Kipping), V3: power-2 law (u1 = c, u2 = alpha)
-    bb = _fit(lcs, pri, tmp_path, ld_laws={'V1': 'quadratic', 'V2': 'squareroot', 'V3': 'power2'},
+    bb = _load(lcs, pri, tmp_path, ld_laws={'V1': 'quadratic', 'V2': 'squareroot', 'V3': 'power2'},
               linear=['time'])
     _compare(bb, tol_model=1e-5)          # juliet's own batman: a few ppm (see _compare_accurate_batman)
     _compare_accurate_batman(bb)
@@ -241,7 +300,7 @@ def test_eclipse_secosomega_and_supersampling(tmp_path):
            'b_p1': ('uniform', [0., 0.5]), 'a_p1': ('normal', [16., 0.3]),
            'secosomega_p1': ('uniform', [-0.1, 0.1]), 'sesinomega_p1': ('uniform', [-0.1, 0.1]),
            'fp_p1': ('uniform', [0., 1e-3]), 't_secondary_p1': ('normal', [T0 + per / 2, 0.005])}
-    bb = _fit(lcs, pri, tmp_path, linear=['time'], supersample={'E2': (5, 0.01)})
+    bb = _load(lcs, pri, tmp_path, linear=['time'], supersample={'E2': (5, 0.01)})
     _compare(bb)
 
 
@@ -258,7 +317,7 @@ def test_transit_eclipse_phase_curves(tmp_path):
            'fp_p1_PC': ('uniform', [1e-3, 5e-3]), 'C1_p1_PC': ('uniform', [0., 2e-3]),
            'D1_p1_PC': ('uniform', [-5e-4, 5e-4]), 'C2_p1_PC': ('uniform', [-2e-4, 2e-4]),
            'fp_p1_PS': ('uniform', [1e-3, 5e-3]), 'phaseoffset_p1_PS': ('uniform', [-30., 30.])}
-    bb = _fit(lcs, pri, tmp_path, supersample={'PC': (3, 0.003)})
+    bb = _load(lcs, pri, tmp_path, supersample={'PC': (3, 0.003)})
     assert bb.models['PC']['phasecurve'] and bb.models['PS']['phasecurve']
     _compare(bb)
 
@@ -272,7 +331,7 @@ def test_eclipse_with_transit_no_phase_curve(tmp_path):
            'b_p1': ('uniform', [0., 0.6]), 'a_p1': ('uniform', [4.5, 5.5]), 'ecc_p1': ('fixed', 0.),
            'omega_p1': ('fixed', 90.), 'q1_TE': ('uniform', [0., 1.]), 'q2_TE': ('uniform', [0., 1.]),
            't_secondary_p1': ('normal', [T0 + per / 2, 0.003]), 'fp_p1': ('uniform', [0., 2e-3])}
-    _compare(_fit(lcs, pri, tmp_path))
+    _compare(_load(lcs, pri, tmp_path))
 
 
 @pytest.mark.reference
@@ -286,10 +345,10 @@ def test_two_planets_r1r2_and_ecosomega(tmp_path):
            'p_p2': ('uniform', [0.03, 0.06]), 'b_p2': ('uniform', [0., 0.7]), 'a_p2': ('uniform', [10., 14.]),
            'ecc_p2': ('fixed', 0.), 'omega_p2': ('fixed', 90.),
            'q1_W': ('uniform', [0., 1.]), 'q2_W': ('uniform', [0., 1.])}
-    bb = _fit(lcs, pri, tmp_path)
+    bb = _load(lcs, pri, tmp_path)
     _compare(bb, pl=0.05, pu=0.15)
     # periods must increase with the planet number (juliet rejects such a draw)
-    jm = JaxModel.from_fit(bb, pl=0.05, pu=0.15)
+    jm = bb.model(pl=0.05, pu=0.15)
     x = jm.prior_set.centre()
     assert np.isfinite(float(jm.log_likelihood(x)))
     x[jm.prior_set.index['P_p2']] = 2.9
@@ -297,8 +356,8 @@ def test_two_planets_r1r2_and_ecosomega(tmp_path):
     # juliet sorts the planet numbers: the same with the priors of p2 first
     rev = dict(sorted(pri.items(), key=lambda kv: not kv[0].endswith('p2')))
     assert list(rev)[0].endswith('p2')
-    bb2 = _fit(lcs, rev, str(tmp_path) + '_rev')
-    assert JaxModel.from_fit(bb2, pl=0.05, pu=0.15).planets == [1, 2]
+    bb2 = _load(lcs, rev, str(tmp_path) + '_rev')
+    assert bb2.model(pl=0.05, pu=0.15).planets == [1, 2]
     _compare(bb2, pl=0.05, pu=0.15)
 
 
@@ -318,16 +377,74 @@ def test_non_linear_groups_and_shared_parameters(tmp_path):
     pri.update({'q1_N3': ('uniform', [0., 1.]), 'q2_N3': ('uniform', [0., 1.]),
                 'p_p1_N1_N2': ('uniform', [0.08, 0.12]), 'p_p1_N3': ('uniform', [0.08, 0.12]),
                 'amp_N1': ('uniform', [-1e-3, 1e-3]), 'off_N': ('uniform', [-1e-3, 1e-3]),
-                'off2_N': ('uniform', [-1e-3, 1e-3]), 'sigma_w_G': ('loguniform', [1., 1e3])})
+                'off2_N': ('uniform', [-1e-3, 1e-3]), 'sigma_w_G': ('loguniform', [1., 1e3]),
+                **_ramp_priors(lcs['N1'], 'N1', 2)})
     del pri['p_p1']
     nl = {'N1': {'function': sine_mult, 'regressor': 'time', 'multiplicative': True},
           'N3': {'function': offset_add, 'regressor': ['dy', 'ds']}}
-    bb = _fit(lcs, pri, tmp_path, non_linear=nl, ramp={'N1': 2}, linear={'N2': ['dy']},
+    bb = _load(lcs, pri, tmp_path, non_linear=nl, linear={'N2': ['dy']},
               groups={'G': ['N2', 'N3']})
-    jm = JaxModel.from_fit(bb)
+    jm = bb.model()
     assert jm.config['N2']['sigma_w'] == 'sigma_w_N2_N3'
     assert jm.config['N1']['planets'][0]['p'] == 'p_p1_N1_N2'
     _compare(bb)
+
+
+def _ttv_lcs():
+    """Three transits of p1 (period 3 d) in two datasets, V2 supersampled: V1 has
+    transits 0 and 1, V2 transit 2."""
+    t1 = T0 + np.concatenate([np.linspace(-0.12, 0.12, 200), 3. + np.linspace(-0.1, 0.12, 180)])
+    t2 = T0 + 6. + np.linspace(-0.12, 0.1, 160)
+    return {'V1': _lc(t1, 1), 'V2': _lc(t2, 2)}
+
+
+@pytest.mark.reference
+def test_ttvs_dt_against_juliet(tmp_path):
+    lcs = _ttv_lcs()
+    pri = dict(_transit_priors(['V1', 'V2']), P_p1=('normal', [3., 0.001]),
+               dt_p1_V1_0=('normal', [0., 0.005]), dt_p1_V1_1=('normal', [0., 0.005]),
+               dt_p1_V2_2=('normal', [0., 0.005]))
+    bb = _load(lcs, pri, tmp_path, supersample={'V2': (5, 0.01)})
+    jm = bb.model()
+    assert jm.ttv['p1']['kind'] == 'dt' and len(jm.ttv['p1']['entries']) == 3
+    _compare(bb)
+    # a shift moves the transit: the model with dt equals the one without at shifted times
+    x = jm.prior_set.centre()
+    pv = jm.params(x)
+    i = jm.prior_set.free.index('dt_p1_V1_1')
+    x2 = np.array(x)
+    x2[i] = 0.004
+    t = np.asarray(jm.data['V1']['t'])
+    m0 = np.asarray(jm.evaluate(x, 'V1')['planet'])
+    m1 = np.asarray(jm.evaluate(x2, 'V1')['planet'])
+    second = t > T0 + 1.5
+    assert np.allclose(m0[~second], m1[~second], rtol=0, atol=0)
+    assert np.allclose(m1[second], np.asarray(jm.planet_model(pv, 'V1', t[second] - 0.004)), atol=1e-12)
+    # derived transit times, as juliet adds them to its posteriors
+    post = {k: np.array([float(v)]) for k, v in pv.items()}
+    d = jm.derived_samples(post)
+    assert np.isclose(d['T_p1_V1_1'][0], float(pv['t0_p1']) + float(pv['P_p1']) + float(pv['dt_p1_V1_1']))
+
+
+@pytest.mark.reference
+def test_ttvs_transit_times_against_juliet(tmp_path):
+    lcs = _ttv_lcs()
+    pri = {k: v for k, v in _transit_priors(['V1', 'V2']).items() if k not in ('P_p1', 't0_p1')}
+    pri.update(T_p1_V1_0=('normal', [T0, 0.003]), T_p1_V1_1=('normal', [T0 + 3., 0.003]),
+               T_p1_V2_2=('normal', [T0 + 6., 0.003]))
+    bb = _load(lcs, pri, tmp_path, supersample={'V2': (5, 0.01)})
+    jm = bb.model()
+    assert 'P_p1' not in jm.priors and jm.ttv['p1']['kind'] == 'T'
+    _compare(bb)
+    # P and t0: the least-squares line through the transit times
+    x = jm.prior_set.sample(np.random.default_rng(3), 1)[0]
+    pv = jm.params(x)
+    T = np.array([float(pv[f'T_p1_{i}_{n}']) for i, n in (('V1', 0), ('V1', 1), ('V2', 2))])
+    slope, icpt = np.polyfit([0., 1., 2.], T, 1)
+    assert np.isclose(float(pv['P_p1']), slope, rtol=0, atol=1e-10)
+    assert np.isclose(float(pv['t0_p1']), icpt, rtol=0, atol=1e-8)
+    d = jm.derived_samples({k: np.atleast_1d(float(v)) for k, v in pv.items() if k in jm.priors})
+    assert np.isclose(d['P_p1'][0], slope, atol=1e-10)
 
 
 @pytest.mark.reference
@@ -341,28 +458,58 @@ def test_other_ld_parametrisations(tmp_path):
            'u1_L2': ('uniform', [0.3, 0.6]), 'u2_L2': ('uniform', [0.0, 0.3]),      # logarithmic, normal
            'c1_L3': ('uniform', [0.4, 0.6]), 'c2_L3': ('uniform', [-0.3, -0.1]),    # nonlinear
            'c3_L3': ('uniform', [0.5, 0.7]), 'c4_L3': ('uniform', [-0.4, -0.2])}
-    bb = _fit(lcs, pri, tmp_path, ld_laws={'L1': 'linear', 'L2': 'logarithmic', 'L3': 'nonlinear'})
-    jm = JaxModel.from_fit(bb)
+    bb = _load(lcs, pri, tmp_path, ld_laws={'L1': 'linear', 'L2': 'logarithmic', 'L3': 'nonlinear'})
+    jm = bb.model()
     assert [jm.config[n]['law'] for n in ('L1', 'L2', 'L3')] == ['linear', 'logarithmic', 'nonlinear']
     _compare(bb, tol_model=1e-5)
+    _compare_accurate_batman(bb)
+
+
+@pytest.mark.reference
+def test_dilution_and_shared_normal_ld(tmp_path):
+    """Free dilution factors (one shared by two instruments), u1/u2 of the quadratic law shared
+    by two instruments, and juliet's limb-darkening string."""
+    t1 = T0 + np.linspace(-0.12, 0.12, 300)
+    lcs = {'X1': _lc(t1, 16), 'X2': _lc(t1 + 3., 17, depth=0.008), 'X3': _lc(t1 + 6., 18, depth=0.006)}
+    pri = _transit_priors(['X1', 'X2'], law='u', shared_ld=True)
+    pri.update({'q1_X3': ('uniform', [0., 1.]), 'q2_X3': ('uniform', [0., 1.]),
+                'mdilution_X1_X2': ('uniform', [0.6, 1.]), 'mdilution_X3': ('uniform', [0.5, 1.]),
+                'mflux_X1_X3': ('normal', [0., 1e-3])})
+    bb = _load(lcs, pri, tmp_path, ld_laws='X1-quadratic,X2-quadratic,X3-squareroot')
+    jm = bb.model()
+    assert [jm.config[n]['law'] for n in lcs] == ['quadratic', 'quadratic', 'squareroot']
+    assert jm.config['X2']['mdilution'] == 'mdilution_X1_X2' and jm.config['X3']['mflux'] == 'mflux_X1_X3'
+    _compare(bb, tol_model=1e-5)          # square-root law: juliet's batman step (see above)
     _compare_accurate_batman(bb)
 
 
 def test_unsupported_features_raise(tmp_path):
     t1 = T0 + np.linspace(-0.12, 0.12, 300)
     lcs = {'V1': _lc(t1, 1)}
-    bb = _fit(lcs, dict(_transit_priors(['V1']), dt_p1_V1_1=('normal', [0., 0.01])), tmp_path)
-    with pytest.raises(NotImplementedError, match='TTV'):
-        JaxModel.from_fit(bb)
-    bb = _fit(lcs, _transit_priors(['V1']), tmp_path)
+    # TTVs: one parametrisation per planet, and T_ priors replace P_ and t0_
+    with pytest.raises(ValueError, match='one TTV parametrisation'):
+        _load(lcs, dict(_transit_priors(['V1']), dt_p1_V1_0=('normal', [0., 0.01]),
+                        T_p1_V1_1=('normal', [T0 + 3., 0.01])), tmp_path)
+    with pytest.raises(ValueError, match='least-squares line'):
+        _load(lcs, dict(_transit_priors(['V1']), T_p1_V1_0=('normal', [T0, 0.01]),
+                        T_p1_V1_1=('normal', [T0 + 3., 0.01])), tmp_path)
+    tp = {k: v for k, v in _transit_priors(['V1']).items() if k not in ('P_p1', 't0_p1')}
+    with pytest.raises(ValueError, match='at least two different transits'):
+        _load(lcs, dict(tp, T_p1_V1_0=('normal', [T0, 0.01])), tmp_path)
+    # juliet's global GPs (one GP over the residuals of all instruments): out of scope
+    for k in ('GP_sigma_lc', 'GP_sigma_rv'):
+        with pytest.raises(NotImplementedError, match='Global'):
+            _load(lcs, dict(_transit_priors(['V1']), **{k: ('loguniform', [1e-5, 1e-3])}), tmp_path,
+                  gp='time', complete=False)
+    bb = _load(lcs, _transit_priors(['V1']), tmp_path)
     with pytest.raises(ValueError, match='stellar_radius'):
-        JaxModel.from_fit(bb, light_travel_delay=True)
+        bb.model(light_travel_delay=True)
 
 
 def test_gradient_and_density(tmp_path):
     t1 = T0 + np.linspace(-0.12, 0.12, 300)
-    bb = _fit({'V1': _lc(t1, 1)}, _transit_priors(['V1']), tmp_path, linear=['time'])
-    jm = JaxModel.from_fit(bb)
+    bb = _load({'V1': _lc(t1, 1)}, _transit_priors(['V1']), tmp_path, linear=['time'])
+    jm = bb.model()
     z = jnp.asarray(jm.prior_set.unconstrain(jm.prior_set.centre()))
     v, g = jax.value_and_grad(jm._log_density)(z)
     assert np.isfinite(float(v)) and np.all(np.isfinite(np.asarray(g)))
@@ -395,7 +542,7 @@ def _batman_lc(seed=1, n=250, noise=5e-4):
     pm.u, pm.limb_dark = [0.3, 0.2], 'quadratic'
     f = batman.TransitModel(pm, t).light_curve(pm)
     flux = 100. * (f[:, None] + rng.normal(0, noise, (n, 2)))
-    return LightCurves(t, flux, np.full_like(flux, 100. * noise), wavelength=np.array([1., 2.]))
+    return _white_light(t, flux, np.full_like(flux, 100. * noise))
 
 
 def _sampler_priors():
@@ -414,14 +561,14 @@ def test_sampler_names():
 
 @pytest.mark.slow
 def test_sampler_options_and_starts(tmp_path):
-    bb = _fit({'V1': _batman_lc()}, _sampler_priors(), tmp_path)
+    bb = _load({'V1': _batman_lc()}, _sampler_priors(), tmp_path)
     from osiris.samplers import run_sampler
     with pytest.raises(TypeError, match='Unknown option'):
-        run_sampler(JaxModel.from_fit(bb), 'blackjax-nuts', nsample=10)
+        run_sampler(bb.model(), 'blackjax-nuts', nsample=10)
     with pytest.raises(TypeError, match='Unknown option'):
-        run_sampler(JaxModel.from_fit(bb), 'blackjax-nss', nchains=2)
+        run_sampler(bb.model(), 'blackjax-nss', nchains=2)
     # other starts and the sequential chains
-    m = JaxModel.from_fit(bb)
+    m = bb.model()
     tiny = dict(nchains=2, nwarmup=100, nsamples=50, progress=False)
     for init in ('prior', dict(zip(m.prior_set.free, m.prior_set.centre()))):
         for method in ('vectorized', 'sequential'):
@@ -442,11 +589,11 @@ def np_mult(x, pv):                          # NumPy applied to a parameter: can
 @pytest.mark.slow
 def test_jax_fit_needs_jax_numpy_functions(tmp_path):
     pri = dict(_sampler_priors(), amp_V1=('uniform', [-1e-3, 1e-3]))
-    bb = _fit({'V1': _batman_lc()}, pri, tmp_path,
+    bb = _load({'V1': _batman_lc()}, pri, tmp_path,
               non_linear={'V1': {'function': np_mult, 'multiplicative': True}})
     from osiris.samplers import run_sampler
     with pytest.raises(TypeError, match='jax.numpy'):
-        run_sampler(JaxModel.from_fit(bb), 'blackjax-nuts', **SHORT)
+        run_sampler(bb.model(), 'blackjax-nuts', **SHORT)
 
 
 
@@ -495,13 +642,13 @@ def test_gp_kernels_against_juliet(tmp_path, kernel):
     with the exact solution for george's kernel matrix. The Matern kernels
     differ by celerite's eps = 0.01 approximation (the JAX kernel is exact).
     """
-    jk, gpin, gpri = GP_KERNEL_PRIORS[kernel]
+    _, gpin, gpri = GP_KERNEL_PRIORS[kernel]
     t1 = T0 + np.linspace(-0.12, 0.12, 300)
-    bb = _fit({'V1': _lc(t1, 1)}, dict(_transit_priors(['V1']), **gpri), tmp_path, gp=gpin,
-              linear=['time'], gp_kernel=jk or 'matern')
-    # no default priors added to the GP priors of another kernel than gp_kernel
+    bb = _load({'V1': _lc(t1, 1)}, dict(_transit_priors(['V1']), **gpri), tmp_path, gp=gpin,
+              linear=['time'])
+    # no suggested priors added to the GP priors (the prior names choose the kernel)
     assert sorted(k for k in bb.priors if k.startswith('GP_')) == sorted(gpri)
-    jm, jl = JaxModel.from_fit(bb), _juliet_model(bb)
+    jm, jl = bb.model(), _juliet_model(bb)
     assert jm.config['V1']['gp'] == kernel
     george = kernel in ('SEKernel', 'M32Kernel', 'ExpSineSquaredSEKernel')
     matern = 'Matern' in kernel and 'M32' not in kernel
@@ -597,12 +744,12 @@ def test_sho_rho_kernels_setup(tmp_path):
     lc = _batman_lc(n=150)
     sho = {'GP_S0_V1': ('loguniform', [1e-13, 1e-6]), 'GP_Q_V1': ('fixed', 1 / np.sqrt(2)),
            'GP_rho_V1': ('loguniform', [0.002, 0.5])}
-    bb = _fit({'V1': lc}, dict(_sampler_priors(), **sho), tmp_path / 'a', gp='time')
+    bb = _load({'V1': lc}, dict(_sampler_priors(), **sho), tmp_path / 'a', gp='time')
     assert sorted(k for k in bb.priors if k.startswith('GP')) == sorted(sho)   # no GP_sigma added
-    assert JaxModel.from_fit(bb).config['V1']['gp'] == 'CeleriteSHORhoKernel'
+    assert bb.model().config['V1']['gp'] == 'CeleriteSHORhoKernel'
     # two independent SHOs
-    bb = _fit({'V1': lc}, dict(_sampler_priors(), **TWO_SHO), tmp_path / 'd', gp='time')
-    m = JaxModel.from_fit(bb)
+    bb = _load({'V1': lc}, dict(_sampler_priors(), **TWO_SHO), tmp_path / 'd', gp='time')
+    m = bb.model()
     assert m.config['V1']['gp'] == 'CeleriteTwoSHOKernel'
     xs = m.prior_set.sample(np.random.default_rng(1), 50)
     i1, i2 = m.prior_set.free.index('GP_rho1_V1'), m.prior_set.free.index('GP_rho2_V1')
@@ -623,13 +770,14 @@ def test_two_sho_fit_recovers_timescales(tmp_path):
     truth = dict(S01=None, Q1=1 / np.sqrt(2), rho1=0.012, S02=None, Q2=1 / np.sqrt(2), rho2=0.08)
     for k, amp in (('1', 5e-4), ('2', 5e-4)):        # S0 for an rms of amp: S0 omega0 Q = amp^2
         truth['S0' + k] = amp ** 2 / (2 * np.pi / truth['rho' + k] * truth['Q' + k])
-    t = np.asarray(lc.times)
+    t = lc['t']
     red = np.asarray(GaussianProcess(G.build_kernel('CeleriteTwoSHOKernel', truth), jnp.asarray(t - t[0]))
                      .sample(jax.random.PRNGKey(7)))
-    lc = LightCurves(lc.times, lc.flux * (1. + red)[:, None], lc.err, wavelength=lc.wavelength)
-    bb = _fit({'V1': lc}, dict(_sampler_priors(), **TWO_SHO), tmp_path, gp='time')
+    m = np.median(lc['y'] * (1. + red))       # the white light of the reddened channels, renormalised
+    lc = dict(lc, y=lc['y'] * (1. + red) / m, e=lc['e'] / m)
+    bb = _load({'V1': lc}, dict(_sampler_priors(), **TWO_SHO), tmp_path, gp='time')
     from osiris.samplers import run_sampler
-    res = run_sampler(JaxModel.from_fit(bb), 'blackjax-nuts',
+    res = run_sampler(bb.model(), 'blackjax-nuts',
                       **dict(SHORT, nchains=4, nwarmup=500, nsamples=300, checkpoint_every=None))
     r1, r2 = res.chains('GP_rho1_V1'), res.chains('GP_rho2_V1')
     assert np.all(r1 <= r2)
@@ -679,9 +827,9 @@ def test_radial_velocities_against_juliet(tmp_path, monkeypatch):
                secosomega_p2=('uniform', [-0.5, 0.5]), sesinomega_p2=('uniform', [-0.5, 0.5]),
                rv_slope=('uniform', [-1., 1.]), rv_quad=('uniform', [-0.01, 0.01]))
     rvs = {'HARPS': _rv_data(), 'ESPR': _rv_data(seed=6, n=25)}
-    bb = _fit({'V1': _lc(t1, 1)}, pri, tmp_path, rvs=rvs)
+    bb = _load({'V1': _lc(t1, 1)}, pri, tmp_path, rvs=rvs)
     ta = 0.5 * (min(v[0].min() for v in rvs.values()) + max(v[0].max() for v in rvs.values()))
-    jm = JaxModel.from_fit(bb, ta=ta)
+    jm = bb.model(ta=ta)
     assert jm.rv_planets == [1, 2] and jm.rv_trend == 'quad'
     jr = _juliet_model(bb, modeltype='rv', ta=ta)
     ps = jm.prior_set
@@ -705,6 +853,236 @@ def test_radial_velocities_against_juliet(tmp_path, monkeypatch):
         assert np.isclose(ll_r, jr.get_log_likelihood(dict(pv)), rtol=1e-10)
     assert nvalid >= 10
 
+
+
+# RV GP priors of every juliet kernel (amplitudes in m/s, timescales in days; the george
+# kernels' sigma in m/s: juliet's sigma_factor is 1 for RVs)
+RV_GP_PRIORS = {
+    'CeleriteExpKernel': ('time', {'GP_sigma_HARPS': ('loguniform', [1., 100.]),
+                                   'GP_timescale_HARPS': ('loguniform', [0.02, 1.])}),
+    'CeleriteMaternKernel': ('time', {'GP_sigma_HARPS': ('loguniform', [0.5, 20.]),
+                                      'GP_rho_HARPS': ('loguniform', [0.5, 30.])}),
+    'CeleriteMaternExpKernel': ('time', {'GP_sigma_HARPS': ('loguniform', [1., 100.]),
+                                         'GP_timescale_HARPS': ('loguniform', [0.02, 1.]),
+                                         'GP_rho_HARPS': ('loguniform', [0.5, 30.])}),
+    'CeleriteSHOKernel': ('time', {'GP_S0_HARPS': ('loguniform', [0.1, 100.]),
+                                   'GP_Q_HARPS': ('loguniform', [0.2, 5.]),
+                                   'GP_omega0_HARPS': ('loguniform', [0.2, 5.])}),
+    'CeleriteQPKernel': ('time', {'GP_B_HARPS': ('loguniform', [1., 100.]), 'GP_L_HARPS': ('loguniform', [2., 50.]),
+                                  'GP_Prot_HARPS': ('loguniform', [5., 30.]),
+                                  'GP_C_HARPS': ('loguniform', [0.01, 10.])}),
+    'CeleriteDoubleSHOKernel': ('time', {'GP_sigma_HARPS': ('loguniform', [0.5, 20.]),
+                                         'GP_Q0_HARPS': ('loguniform', [0.1, 5.]),
+                                         'GP_period_HARPS': ('loguniform', [5., 30.]),
+                                         'GP_f_HARPS': ('uniform', [0.1, 1.]),
+                                         'GP_dQ_HARPS': ('loguniform', [0.1, 5.])}),
+    'CeleriteMaternSHOKernel': ('time', {'GP_sigma_HARPS': ('loguniform', [0.5, 20.]),
+                                         'GP_rho_HARPS': ('loguniform', [0.5, 30.]),
+                                         'GP_S0_HARPS': ('loguniform', [0.1, 100.]),
+                                         'GP_Q_HARPS': ('loguniform', [0.6, 5.]),
+                                         'GP_omega0_HARPS': ('loguniform', [0.2, 5.])}),
+    'SEKernel': ('time+fwhm', {'GP_sigma_HARPS': ('loguniform', [0.5, 20.]),
+                               'GP_alpha0_HARPS': ('loguniform', [1e-3, 1.]),
+                               'GP_alpha1_HARPS': ('loguniform', [0.01, 1.])}),
+    'M32Kernel': ('time', {'GP_sigma_HARPS': ('loguniform', [0.5, 20.]),
+                           'GP_malpha0_HARPS': ('loguniform', [1e-3, 1.])}),
+    'ExpSineSquaredSEKernel': ('time', {'GP_sigma_HARPS': ('loguniform', [0.5, 20.]),
+                                        'GP_alpha_HARPS': ('loguniform', [1e-4, 0.1]),
+                                        'GP_Gamma_HARPS': ('loguniform', [1.5, 20.]),
+                                        'GP_Prot_HARPS': ('loguniform', [5., 30.])}),
+}
+
+
+def _rv_systematics_data(seed=11):
+    """Two RV instruments with activity (a sine), linear trends in two regressors (HARPS)
+    and one (ESPR), and a second GP input (fwhm) for HARPS."""
+    rng = np.random.default_rng(seed)
+    out = {}
+    for n, s0, nrow, ncol in (('HARPS', 5, 45, 2), ('ESPR', 6, 30, 1)):
+        t, rv, err = _rv_data(seed=s0, n=nrow)
+        X = rng.normal(0, 1, (nrow, ncol))
+        rv = rv + 8. * np.sin(2 * np.pi * (t - T0) / 13.) + X @ np.array([2., -1.][:ncol])
+        out[n] = dict(t=t, rv=rv, err=err, X=X, fwhm=rng.normal(0, 1, nrow))
+    return out
+
+
+def _rv_systematics_priors():
+    return {'P_p1': ('normal', [3., 0.001]), 't0_p1': ('normal', [T0, 0.01]), 'K_p1': ('uniform', [20., 40.]),
+            'ecc_p1': ('uniform', [0., 0.4]), 'omega_p1': ('uniform', [0., 360.]),
+            'mu_HARPS': ('uniform', [-10., 20.]), 'mu_ESPR': ('uniform', [-10., 20.]),
+            'sigma_w_HARPS': ('loguniform', [0.1, 10.]), 'sigma_w_ESPR': ('loguniform', [0.1, 10.]),
+            'theta0_HARPS_ESPR': ('uniform', [-5., 5.]), 'theta1_HARPS': ('uniform', [-5., 5.])}
+
+
+def _rv_load(rvd, priors, tmp_path, gp=None, gp_instruments=('HARPS',), **kw):
+    G = {}
+    for n in gp_instruments:
+        if gp == 'time':
+            G[n] = rvd[n]['t']
+        elif gp == 'time+fwhm':
+            G[n] = np.column_stack([rvd[n]['t'] - T0, rvd[n]['fwhm']])
+    ds = osiris.load(priors=priors, **kw, t_rv={n: v['t'] for n, v in rvd.items()},
+                     y_rv={n: v['rv'] for n, v in rvd.items()}, yerr_rv={n: v['err'] for n, v in rvd.items()},
+                     linear_regressors_rv={n: v['X'] for n, v in rvd.items()}, GP_regressors_rv=G or None)
+    ds.ref_folder = str(tmp_path)
+    return ds
+
+
+def _exact_matern_covariance(kernel, p, t):
+    """Exact covariance of juliet's Matern kernels (celerite approximates the Matern-3/2 with
+    eps = 0.01; its SHO term is exact)."""
+    from celerite import terms
+    tau = np.abs(t[:, None] - t[None, :])
+
+    def matern(sigma, rho):
+        d = np.sqrt(3.) * tau / rho
+        return sigma ** 2 * (1. + d) * np.exp(-d)
+
+    if kernel == 'CeleriteMaternKernel':
+        return matern(p['sigma'], p['rho'])
+    if kernel == 'CeleriteMaternExpKernel':
+        return p['sigma'] * np.exp(-p['timescale'] * tau) * matern(1., p['rho'])
+    sho = terms.SHOTerm(np.log(p['S0']), np.log(p['Q']), np.log(p['omega0']))
+    return matern(p['sigma'], p['rho']) + sho.get_value(tau)
+
+
+@pytest.mark.reference
+@pytest.mark.parametrize('kernel', list(RV_GP_PRIORS))
+def test_rv_linear_and_gp_kernels_against_juliet(tmp_path, monkeypatch, kernel):
+    """RV linear models (a coefficient shared by two instruments) and a GP on one RV
+    instrument, every juliet kernel: deterministic models, variances, GP log-likelihoods and
+    predictions against juliet at prior draws. As for light curves, the george kernels are
+    compared with the exact solution of george's kernel matrix. The Matern kernels are
+    compared with the exact Matern-3/2 (dense); juliet's celerite approximates it (eps =
+    0.01), which over RV time spans of many points costs up to a few 1e-3 of lnL."""
+    import radvel.kepler
+    monkeypatch.setattr(radvel.kepler, 'kepler', _converged_kepler)
+    gpin, gpri = RV_GP_PRIORS[kernel]
+    ds = _rv_load(_rv_systematics_data(), dict(_rv_systematics_priors(), **gpri), tmp_path, gp=gpin)
+    jm = ds.model()
+    cfg = jm.rv_inst_config['HARPS']
+    assert cfg['gp'] == kernel and cfg['theta'] == ['theta0_HARPS_ESPR', 'theta1_HARPS']
+    assert jm.rv_inst_config['ESPR']['gp'] is None and jm.rv_inst_config['ESPR']['theta'] == ['theta0_HARPS_ESPR']
+    jr = _juliet_model(ds, modeltype='rv', ta=jm.ta)
+    george = kernel in ('SEKernel', 'M32Kernel', 'ExpSineSquaredSEKernel')
+    matern = 'Matern' in kernel and 'M32' not in kernel
+    nm = jr.dictionary['HARPS']['noise_model']
+    ps = jm.prior_set
+    nvalid, worst = 0, [0., 0.]
+    for x in ps.sample(np.random.default_rng(3), 30):
+        pv = {k: float(v) for k, v in ps.as_dict(x).items()}
+        jr.generate(dict(pv))
+        pvj = jm.params(jnp.asarray(x))
+        ok = bool(jr.modelOK)
+        assert np.isfinite(float(jm.log_likelihood(x))) == ok
+        if not ok:
+            continue
+        nvalid += 1
+        ll_j = 0.
+        for n in jm.rv_names:
+            c = jm.rv_components(pvj, n)
+            mj = np.asarray(jr.model[n]['deterministic'])
+            vj = np.asarray(jr.model[n]['deterministic_variances'])
+            assert np.max(np.abs(mj - np.asarray(c['model']))) < 1e-8
+            assert np.allclose(vj, c['variance'], rtol=1e-12, atol=0)
+            r = np.asarray(jr.data[n]) - mj
+            if n == 'ESPR':
+                ll_j += -0.5 * np.sum(np.log(2 * np.pi * vj) + r ** 2 / vj)
+                continue
+            jr.residuals = r
+            _, pred_j, _ = jr.get_GP_plus_deterministic_model(dict(pv), instrument=n)
+            nm.set_parameter_vector(dict(pv))
+            K = None
+            if george:
+                K = nm.GP.get_matrix(nm.X)
+            elif matern:
+                K = _exact_matern_covariance(kernel, {v: pv[k] for v, k in cfg['gp_params'].items()},
+                                             np.asarray(jm.rv_data[n]['t']))
+            ll_c = nm.GP.log_likelihood(r)               # juliet's (celerite or george HODLR)
+            if K is not None:
+                _, ldet = np.linalg.slogdet(K + np.diag(vj))
+                llg = -0.5 * (r @ np.linalg.solve(K + np.diag(vj), r) + ldet + r.size * np.log(2 * np.pi))
+                pred_c, pred_j = pred_j, K @ np.linalg.solve(K + np.diag(vj), r)
+            else:
+                llg = ll_c
+            ll_j += llg
+            g = jm._gp(pvj, n, jm.rv_data[n], jnp.asarray(vj))
+            llx = float(g.log_probability(jnp.asarray(r)))
+            assert abs(llx - llg) <= 1e-10 * abs(llg) + 1e-6, (llg, llx)
+            pred_x = np.asarray(jm.gp_prediction(pvj, n))
+            assert np.max(np.abs(pred_x - pred_j)) <= 1e-8 * np.std(r), np.max(np.abs(pred_x - pred_j)) / np.std(r)
+            if matern:                                   # juliet itself: celerite's eps
+                worst[0] = max(worst[0], abs(llx - ll_c) / abs(ll_c))
+                worst[1] = max(worst[1], np.max(np.abs(pred_x - pred_c)) / np.std(r))
+        ll_x = float(jm.log_likelihood(x))
+        assert abs(ll_x - ll_j) <= 1e-10 * abs(ll_j) + 1e-6, (ll_j, ll_x)
+    assert nvalid >= 10
+    print(kernel, 'juliet (celerite eps) relative lnL, prediction / std(r):', worst)
+    assert worst[0] < 5e-3 and worst[1] < 0.05, worst
+
+
+def _same_loglike_as_separate(shared, separate, names, ndraw=10, seed=4):
+    """``shared`` (one parameter for several instruments) and ``separate`` (one per
+    instrument) give the same log-likelihood when the separate ones are equal.
+    ``names``: ``{separate name: shared name}``."""
+    ps = shared.prior_set
+    for x in ps.sample(np.random.default_rng(seed), ndraw):
+        pv = ps.as_dict(x)
+        xs = np.array([float(pv[names.get(k, k)]) for k in separate.prior_set.free])
+        a, b = float(shared.log_likelihood(x)), float(separate.log_likelihood(xs))
+        assert np.isfinite(a) and abs(a - b) <= 1e-12 * abs(a), (a, b)
+
+
+def test_shared_gp_hyperparameters(tmp_path):
+    """One GP kernel on several instruments, its hyperparameters shared by naming the
+    instruments (juliet: GP_rho_S1_S2) or a group (GP_rho_S): one parameter, and the
+    likelihood of separate GPs with equal values; light curves and RVs; an amplitude per
+    instrument with a shared timescale."""
+    t1 = T0 + np.linspace(-0.12, 0.12, 200)
+    lcs = {'S1': _lc(t1, 21), 'S2': _lc(t1 + 3., 22)}
+    base = _transit_priors(['S1', 'S2'])
+    sig, rho = ('loguniform', [1e-5, 1e-3]), ('loguniform', [1e-3, 1.])
+    sep = _load(lcs, dict(base, GP_sigma_S1=sig, GP_sigma_S2=sig, GP_rho_S1=rho, GP_rho_S2=rho),
+                tmp_path, gp='time').model()
+    names = {'GP_sigma_S1': 'GP_sigma_S1_S2', 'GP_sigma_S2': 'GP_sigma_S1_S2',
+             'GP_rho_S1': 'GP_rho_S1_S2', 'GP_rho_S2': 'GP_rho_S1_S2'}
+    shared = _load(lcs, dict(base, GP_sigma_S1_S2=sig, GP_rho_S1_S2=rho), tmp_path, gp='time').model()
+    gp_free = [k for k in shared.prior_set.free if k.startswith('GP_')]
+    assert gp_free == ['GP_sigma_S1_S2', 'GP_rho_S1_S2']
+    assert shared.config['S2']['gp_params'] == {'sigma': 'GP_sigma_S1_S2', 'rho': 'GP_rho_S1_S2'}
+    _same_loglike_as_separate(shared, sep, names)
+    # a group shortens the names: the same model
+    grp = _load(lcs, dict(base, GP_sigma_S=sig, GP_rho_S=rho), tmp_path, gp='time', groups={'S': ['S1', 'S2']})
+    assert grp.priors.keys() == _load(lcs, dict(base, GP_sigma_S1_S2=sig, GP_rho_S1_S2=rho), tmp_path,
+                                      gp='time').priors.keys()
+    # shared timescale, an amplitude per instrument
+    mixed = _load(lcs, dict(base, GP_sigma_S1=sig, GP_sigma_S2=sig, GP_rho_S1_S2=rho), tmp_path, gp='time').model()
+    assert mixed.config['S1']['gp_params'] == {'sigma': 'GP_sigma_S1', 'rho': 'GP_rho_S1_S2'}
+    _same_loglike_as_separate(mixed, sep, {k: v for k, v in names.items() if 'rho' in k})
+    # radial velocities
+    rvd = _rv_systematics_data()
+    rbase = {k: v for k, v in _rv_systematics_priors().items() if not k.startswith('theta')}
+    rbase['theta0_HARPS_ESPR'] = ('uniform', [-5., 5.])
+    rbase['theta1_HARPS'] = ('uniform', [-5., 5.])
+    qp = {v: p for v, p in RV_GP_PRIORS['CeleriteQPKernel'][1].items()}
+    sep_rv = {}
+    for n in ('HARPS', 'ESPR'):
+        sep_rv.update({k.replace('HARPS', n): p for k, p in qp.items()})
+    kw = dict(gp='time', gp_instruments=('HARPS', 'ESPR'))
+    sep = _rv_load(rvd, dict(rbase, **sep_rv), tmp_path, **kw).model()
+    shared = _rv_load(rvd, dict(rbase, **{k.replace('HARPS', 'HARPS_ESPR'): p for k, p in qp.items()}),
+                      tmp_path, **kw).model()
+    assert [k for k in shared.prior_set.free if k.startswith('GP_')] == \
+        [k.replace('HARPS', 'HARPS_ESPR') for k in qp]
+    assert shared.rv_inst_config['ESPR']['gp'] == 'CeleriteQPKernel'
+    names = {k.replace('HARPS', n): k.replace('HARPS', 'HARPS_ESPR') for k in qp for n in ('HARPS', 'ESPR')}
+    _same_loglike_as_separate(shared, sep, names)
+    # a group of RV instruments: offsets and jitters stay per instrument (juliet), the GP is shared
+    grp = _rv_load(rvd, dict(rbase, **{k.replace('HARPS', 'R'): p for k, p in qp.items()}), tmp_path,
+                   groups={'R': ['HARPS', 'ESPR']}, **kw).model()
+    assert grp.prior_set.free == shared.prior_set.free
+    x = shared.prior_set.centre()
+    assert float(grp.log_likelihood(x)) == float(shared.log_likelihood(x))
 
 
 @pytest.mark.reference
@@ -752,7 +1130,7 @@ def test_light_travel_delay_against_juliet(tmp_path, ecc):
            'ecc_p1': ('fixed', ecc), 'omega_p1': ('uniform', [0., 360.]) if ecc else ('fixed', 90.),
            'fp_p1': ('uniform', [0., 2e-3]), 'C1_p1': ('uniform', [0., 5e-4]), 'D1_p1': ('uniform', [-1e-4, 1e-4]),
            'q1_V1': ('uniform', [0., 1.]), 'q2_V1': ('uniform', [0., 1.])}
-    bb = _fit({'V1': _lc(t1, 1, depth=0., fp=1e-3, per=per)}, pri, tmp_path, supersample={'V1': (3, 0.002)})
+    bb = _load({'V1': _lc(t1, 1, depth=0., fp=1e-3, per=per)}, pri, tmp_path, supersample={'V1': (3, 0.002)})
     opts = dict(light_travel_delay=True, stellar_radius=0.9)
     _compare(bb, **opts)
     # the delay: eclipse model at t - dt, with dt (x(t0) - x(t)) / c ~ 2 a R* / c at the eclipse
@@ -784,8 +1162,8 @@ def test_planet_models_at_any_times(tmp_path):
            'secosomega_p1': ('uniform', [-0.3, 0.3]), 'sesinomega_p1': ('uniform', [-0.3, 0.3]),
            'fp_p1': ('uniform', [0., 2e-3]), 'C1_p1': ('uniform', [0., 5e-4]), 'D1_p1': ('uniform', [-1e-4, 1e-4]),
            'q1_V1': ('uniform', [0., 1.]), 'q2_V1': ('uniform', [0., 1.])}
-    bb = _fit({'V1': _lc(t1, 1, depth=0., fp=1e-3, per=per)}, pri, tmp_path, supersample={'V1': (3, 0.002)})
-    jm = JaxModel.from_fit(bb, light_travel_delay=True, stellar_radius=0.9)
+    bb = _load({'V1': _lc(t1, 1, depth=0., fp=1e-3, per=per)}, pri, tmp_path, supersample={'V1': (3, 0.002)})
+    jm = bb.model(light_travel_delay=True, stellar_radius=0.9)
     ev = JaxEvaluator(jm, _draws_results(jm))
     at_data = ev.planet_models('V1', nsamples=None)
     perm = np.random.default_rng(0).permutation(t1.size)            # any order
@@ -835,7 +1213,7 @@ CK = dict(nchains=2, nwarmup=60, nsamples=50, progress=False, checkpoint_every=1
 def test_nuts_checkpoint_resume_same_draws(tmp_path, monkeypatch, sampler, method, crash):
     from osiris.samplers import run_sampler
     from osiris.samplers.checkpoint import Checkpoint, CHECKPOINT_FILE
-    m = JaxModel.from_fit(_fit({'V1': _batman_lc(n=150)}, _sampler_priors(), tmp_path / 'f'))
+    m = _load({'V1': _batman_lc(n=150)}, _sampler_priors(), tmp_path / 'f').model()
     ref = run_sampler(m, sampler, chain_method=method, **dict(CK, checkpoint_every=None))
     folder = str(tmp_path / 'ck')
     os.makedirs(folder)
@@ -862,7 +1240,7 @@ def test_nuts_checkpoint_keyboard_interrupt(tmp_path, monkeypatch):
     from osiris.samplers import run_sampler
     import osiris.samplers as smp
     import osiris.samplers.nuts as nuts
-    m = JaxModel.from_fit(_fit({'V1': _batman_lc(n=150)}, _sampler_priors(), tmp_path / 'f'))
+    m = _load({'V1': _batman_lc(n=150)}, _sampler_priors(), tmp_path / 'f').model()
     ref = run_sampler(m, 'blackjax-nuts', **dict(CK, checkpoint_every=None))
     folder = str(tmp_path / 'ck')
     os.makedirs(folder)
@@ -889,7 +1267,7 @@ def test_nuts_checkpoint_keyboard_interrupt(tmp_path, monkeypatch):
 @pytest.mark.slow
 def test_nss_checkpoint_resume_same_draws(tmp_path, monkeypatch):
     from osiris.samplers import run_sampler
-    m = JaxModel.from_fit(_fit({'V1': _batman_lc(n=150)}, _sampler_priors(), tmp_path / 'f'))
+    m = _load({'V1': _batman_lc(n=150)}, _sampler_priors(), tmp_path / 'f').model()
     o = dict(nlive=60, nsamples=200, progress=False, checkpoint_every=1e-9)
     ref = run_sampler(m, 'blackjax-nss', **dict(o, checkpoint_every=None))
     folder = str(tmp_path / 'ck')

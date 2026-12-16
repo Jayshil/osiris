@@ -140,7 +140,32 @@ class JaxEvaluator:
                    linear=np.nanmedian(c['linear'], axis=0) if reg['linear'] is not None else None)
         if reg['gp'] is not None:
             out['gp'], out['gp_upper'], out['gp_lower'] = _quantiles(c['gp'])
+            out['gp_samples'] = c['gp']
         return out
+
+    def offset_levels(self, name, x):
+        """Level the offset gives the model of one dataset, per draw of ``x``: ``1 / (1 + D
+        mflux)`` for a light curve (its out-of-transit flux without systematics), ``mu`` for
+        RVs. ``plot_gp`` adds its departure from the median to the GP of each draw: a GP
+        with a long timescale and the offset both move the level (degenerate), and the sum
+        is what the data constrain."""
+        key = ('level', name)
+        if key not in self._fn:
+            m = self.model
+            if name in m.rv_names:
+                mu = m.rv_inst_config[name]['mu']
+
+                def one(q):
+                    return jnp.asarray(m.params(q)[mu], float)
+            else:
+                cfg = m.config[name]
+
+                def one(q):
+                    pv = m.params(q)
+                    return 1. / (1. + pv[cfg['mdilution']] * pv[cfg['mflux']])
+
+            self._fn[key] = jax.jit(jax.vmap(one))
+        return np.asarray(self._fn[key](jnp.asarray(np.atleast_2d(np.asarray(x, float)))), float)
 
     def planet_models(self, name, nsamples=1000, t=None):
         x = self.draws(nsamples)
@@ -191,9 +216,9 @@ class JaxEvaluator:
         return out
 
     def gp_predict(self, name, x, resid, err, x_pred, params=None):
-        """GP of dataset ``name`` at the posterior medians; ``params``: ``{prior name: value}``
-        replacing some of them (e.g. ``{'GP_rho_V1': 0.1}``)."""
-        cfg = self.model.config[name]
+        """GP of a light-curve dataset or RV instrument ``name`` at the posterior medians;
+        ``params``: ``{prior name: value}`` replacing some of them (e.g. ``{'GP_rho_V1': 0.1}``)."""
+        cfg = self.model.instrument_config(name)
         if cfg['gp'] is None:
             raise ValueError(f'Dataset {name} has no GP.')
         if params is not None and not isinstance(params, dict):
@@ -234,14 +259,40 @@ class JaxEvaluator:
         d = self.model.rv_data[name]
         return tuple(np.asarray(d[k], float) for k in ('t', 'rv', 'err'))
 
-    def rv(self, name, nsamples=1000):
-        """Median RV model (offset, trend, Keplerians) of one instrument."""
+    def rv_regressors(self, name):
+        d = self.model.rv_data[name]
+        X = np.asarray(d['X'])
+        return dict(linear=X if X.shape[1] else None, gp=np.asarray(d['G']) if 'G' in d else None)
+
+    def rv_components(self, name, x):
+        """``(n, npoints)`` RV models of one instrument for draws ``x``: ``model``
+        (deterministic model plus the GP prediction), ``deterministic``, ``gp``, ``linear``,
+        ``function`` (the non-linear function; 1 or 0 without one, as its ``multiplicative``)."""
         key = ('rv', name)
         if key not in self._fn:
             m = self.model
-            self._fn[key] = jax.jit(jax.vmap(lambda q: (m.rv_components(m.params(q), name)['model'],)))
-        (mm,) = self._map(self._fn[key], self.draws(nsamples), 2000)
-        return np.nanmedian(mm, axis=0)
+
+            def one(q):
+                pv = m.params(q)
+                c = m.rv_components(pv, name)
+                g = m.gp_prediction(pv, name, comp=c)
+                f = c.get('function', jnp.full_like(c['model'], float(m.rv_inst_config[name]['multiplicative'])))
+                return c['model'] + g, c['model'], g, c['linear'], f
+
+            self._fn[key] = jax.jit(jax.vmap(one))
+        cfg, n = self.model.rv_inst_config[name], int(self.model.rv_data[name]['t'].size)
+        cost = n * (len(self.model.rv_config) + 4) + (n * n if cfg['gp'] not in (None,) + _gp.QUASISEP else 0)
+        mm, dd, gg, ll, ff = self._map(self._fn[key], x, max(1, int(_ELEMENTS // max(cost, 1))))
+        return dict(model=mm, deterministic=dd, gp=gg, linear=ll, function=ff)
+
+    def rv(self, name, nsamples=1000, components=False):
+        """Median RV model of one instrument (offset, trend, Keplerians, linear model and
+        GP); ``components=True``: a dict with ``model``, ``deterministic``, ``gp``,
+        ``linear`` and ``function``."""
+        c = self.rv_components(name, self.draws(nsamples))
+        if not components:
+            return np.nanmedian(c['model'], axis=0)
+        return {k: np.nanmedian(c[k], axis=0) for k in ('model', 'deterministic', 'gp', 'linear', 'function')}
 
 
 class _Evaluate:
@@ -318,6 +369,72 @@ class _Evaluate:
             out.append({k: (v[0] if single else np.median(v, axis=0)) for k, v in comps.items()})
         return out[0] if len(out) == 1 else tuple(out)
 
+    def _finish(self, inst, samples, comps, has_gp, single, return_samples, return_err, alpha,
+                return_components):
+        """juliet's ``model[inst]['deterministic']``/``['GP']`` of a GP instrument, then the
+        return values."""
+        if has_gp and not single:
+            from .utils import quantile_band
+            store = self.model[inst]
+            det, gp = comps.pop('_deterministic'), comps.pop('_gp')
+            if return_err:
+                (store['deterministic'], store['deterministic_uerror'],
+                 store['deterministic_lerror']) = quantile_band(det, alpha)
+                store['GP'], store['GP_uerror'], store['GP_lerror'] = quantile_band(gp, alpha)
+            else:
+                store['deterministic'], store['GP'] = np.nanmedian(det, axis=0), np.nanmedian(gp, axis=0)
+            if return_components:
+                comps['gp'] = gp
+        else:
+            comps.pop('_deterministic', None)
+            gp = comps.pop('_gp', None)
+            if has_gp and return_components:
+                comps['gp'] = gp
+        return self._output(samples, comps, single, return_samples, return_err, alpha, return_components)
+
+    def _linear_inputs(self, inst, n, X, ntheta):
+        """Linear regressors at new times (standardised as the fitted ones)."""
+        if not ntheta:
+            if X is not None:
+                raise ValueError(f'{inst} has no linear model: LMregressors are not used.')
+            return None
+        if X is None:
+            raise ValueError(f'{inst} has a linear model: give LMregressors at the times t.')
+        X = np.asarray(X, float)
+        X = X[:, None] if X.ndim == 1 else X
+        if X.shape != (n, ntheta):
+            raise ValueError(f'LMregressors: shape {X.shape}, expected {(n, ntheta)}.')
+        st = self._fit.dataset.lm_stats.get(inst)
+        if st is not None:
+            X = (X - st[:, 0]) / st[:, 1]
+        return jnp.asarray(X)
+
+    def _gp_inputs(self, inst, n, G, Gd):
+        """GP regressors at new times (``Gd``: the fitted ones)."""
+        if G is None:
+            raise ValueError(f'{inst} has a GP: give GPregressors at the times t.')
+        G = np.asarray(G, float)
+        Gd = np.asarray(Gd)
+        G = G[:, 0] if G.ndim == 2 and Gd.ndim == 1 and G.shape[1] == 1 else G
+        if G.shape[0] != n or G.ndim != Gd.ndim:
+            raise ValueError(f'GPregressors: shape {G.shape} for {n} times (the fitted GP '
+                             f'regressor has shape {Gd.shape}).')
+        return jnp.asarray(G)
+
+    def _run_dict(self, key, one, x, cost):
+        """Run ``one`` returning a dict; the keys are fixed by a trace on the first draw."""
+        if key not in self._fn:
+            keys = sorted(jax.eval_shape(one, jnp.asarray(x[0])).keys())
+            self._fn[key] = (keys, jax.jit(jax.vmap(lambda q: tuple(one(q)[k] for k in keys))))
+        keys, f = self._fn[key]
+        b = max(1, int(_ELEMENTS // max(cost, 1)))
+        return dict(zip(keys, JaxEvaluator._map(f, x, b)))
+
+    @staticmethod
+    def _split(res):
+        samples = res.pop('model')
+        return samples, res
+
     def _run(self, key, one, x, cost):
         """``one`` (vmapped, jitted, cached under ``key``) over the draws ``x`` in chunks."""
         if key not in self._fn:
@@ -392,24 +509,8 @@ class LCModel(_Evaluate):
                 + (npts * npts if has_gp and cfg['gp'] not in _gp.QUASISEP else 0)
             samples, comps = self._at_times(inst, x, fixed, fkey, t, inputs, evaluate_transit, has_gp,
                                             return_components, cost)
-        if has_gp and not single:
-            from .utils import quantile_band
-            store = self.model[inst]
-            det, gp = comps.pop('_deterministic'), comps.pop('_gp')
-            if return_err:
-                (store['deterministic'], store['deterministic_uerror'],
-                 store['deterministic_lerror']) = quantile_band(det, alpha)
-                store['GP'], store['GP_uerror'], store['GP_lerror'] = quantile_band(gp, alpha)
-            else:
-                store['deterministic'], store['GP'] = np.nanmedian(det, axis=0), np.nanmedian(gp, axis=0)
-            if return_components:
-                comps['gp'] = gp
-        else:
-            comps.pop('_deterministic', None)
-            gp = comps.pop('_gp', None)
-            if has_gp and return_components:
-                comps['gp'] = gp
-        return self._output(samples, comps, single, return_samples, return_err, alpha, return_components)
+        return self._finish(inst, samples, comps, has_gp, single, return_samples, return_err, alpha,
+                            return_components)
 
     def _new_inputs(self, inst, t, G, X, N, evaluate_transit, has_gp):
         fit, m = self._fit, self._fit.model
@@ -418,26 +519,9 @@ class LCModel(_Evaluate):
         if evaluate_transit:
             return out
         if cfg['theta']:
-            if X is None:
-                raise ValueError(f'{inst} has a linear model: give LMregressors at the times t.')
-            X = np.asarray(X, float)
-            X = X[:, None] if X.ndim == 1 else X
-            if X.shape != (t.size, len(cfg['theta'])):
-                raise ValueError(f'LMregressors: shape {X.shape}, expected {(t.size, len(cfg["theta"]))}.')
-            st = fit.dataset.lm_stats.get(inst)
-            if st is not None:
-                X = (X - st[:, 0]) / st[:, 1]
-            out['X'] = jnp.asarray(X)
+            out['X'] = self._linear_inputs(inst, t.size, X, len(cfg['theta']))
         if has_gp:
-            if G is None:
-                raise ValueError(f'{inst} has a GP: give GPregressors at the times t.')
-            G = np.asarray(G, float)
-            Gd = np.asarray(m.data[inst]['G'])
-            G = G[:, 0] if G.ndim == 2 and Gd.ndim == 1 and G.shape[1] == 1 else G
-            if G.shape[0] != t.size or G.ndim != Gd.ndim:
-                raise ValueError(f'GPregressors: shape {G.shape} for {t.size} times (the fitted GP '
-                                 f'regressor has shape {Gd.shape}).')
-            out['G'] = jnp.asarray(G)
+            out['G'] = self._gp_inputs(inst, t.size, G, m.data[inst]['G'])
         if cfg['non_linear'] is not None:
             if N is None:
                 if fit.dataset.non_linear[inst]['regressor'] is not None:
@@ -525,19 +609,6 @@ class LCModel(_Evaluate):
             out['function'] = function
         return out
 
-    def _run_dict(self, key, one, x, cost):
-        """Run ``one`` returning a dict; the keys are fixed by a trace on the first draw."""
-        if key not in self._fn:
-            keys = sorted(jax.eval_shape(one, jnp.asarray(x[0])).keys())
-            self._fn[key] = (keys, jax.jit(jax.vmap(lambda q: tuple(one(q)[k] for k in keys))))
-        keys, f = self._fn[key]
-        b = max(1, int(_ELEMENTS // max(cost, 1)))
-        return dict(zip(keys, JaxEvaluator._map(f, x, b)))
-
-    @staticmethod
-    def _split(res):
-        samples = res.pop('model')
-        return samples, res
 
 
 class RVModel(_Evaluate):
@@ -547,21 +618,47 @@ class RVModel(_Evaluate):
 
     def evaluate(self, instrument=None, parameter_values=None, all_samples=False, nsamples=1000,
                  return_samples=False, t=None, GPregressors=None, LMregressors=None, return_err=False,
-                 alpha=0.68, return_components=False, evaluate_transit=False):
-        """RV model of one instrument (offset, trend and Keplerians) from the posterior
-        draws (juliet's ``evaluate``; arguments as :meth:`LCModel.evaluate`).
-        Components: ``p1``, ``p2``, ... (Keplerian of each planet), ``keplerian``
-        (their sum), ``trend`` and ``mu``."""
+                 alpha=0.68, return_components=False, evaluate_transit=False, NLregressors=None):
+        """RV model of one instrument from the posterior draws (juliet's ``evaluate``;
+        arguments as :meth:`LCModel.evaluate`): offset, trend, Keplerians, linear model,
+        non-linear function and GP (conditioned on the residuals of the data). At new
+        times ``t``, an instrument with a linear model needs ``LMregressors``, one with a
+        GP ``GPregressors`` and one with a non-linear function of another regressor than
+        the time ``NLregressors``. Components: ``p1``, ``p2``, ... (Keplerian of each
+        planet), ``keplerian`` (their sum), ``trend``, ``mu``, and ``lm``, ``function``
+        and ``gp`` where the instrument has them."""
         if evaluate_transit:
             raise ValueError('evaluate_transit is for light curves.')
-        if GPregressors is not None or LMregressors is not None:
-            raise ValueError('This fit has no GP or linear model on radial velocities.')
         m = self._fit.model
         inst = self._instrument(instrument)
+        cfg, d = m.rv_inst_config[inst], m.rv_data[inst]
         x, fixed, single = self._draws(parameter_values, all_samples, nsamples)
         fkey = None if fixed is None else tuple(sorted(fixed.items()))
-        tt = m.rv_data[inst]['t'] if t is None else jnp.asarray(np.asarray(t, float).ravel())
-        mu = f'mu_{inst}'
+        has_gp = cfg['gp'] is not None
+        npts = int(d['t'].size)
+        nl = cfg['non_linear']
+        if t is None:
+            tt, X, G = d['t'], d['X'], None
+            N = d.get('N')
+        else:
+            tt = jnp.asarray(np.asarray(t, float).ravel())
+            X = self._linear_inputs(inst, int(tt.size), LMregressors, len(cfg['theta']))
+            if has_gp:
+                G = self._gp_inputs(inst, int(tt.size), GPregressors, d['G'])
+            elif GPregressors is not None:
+                raise ValueError(f'{inst} has no GP: GPregressors are not used.')
+            else:
+                G = None
+            N = None
+            if nl is not None:
+                if NLregressors is None:
+                    if self._fit.dataset.non_linear[inst]['regressor'] is not None:
+                        raise ValueError(f'{inst} has a non-linear function: give NLregressors at the times t.')
+                    NLregressors = t
+                N = jnp.asarray(np.asarray(NLregressors, float))
+            elif NLregressors is not None:
+                raise ValueError(f'{inst} has no non-linear function: NLregressors are not used.')
+        mu = cfg['mu']
 
         def one(q):
             pv = m.params(q, fixed)
@@ -569,10 +666,31 @@ class RVModel(_Evaluate):
             kep = jnp.zeros_like(tt)
             for k in r['planets']:
                 kep = kep + k
-            return (kep + r['trend'] + pv[mu], kep, r['trend'], jnp.asarray(pv[mu]), *r['planets'])
+            det = kep + r['trend'] + pv[mu]
+            out = dict(keplerian=kep, trend=r['trend'], mu=jnp.asarray(pv[mu]))
+            out.update({f'p{pp["n"]}': v for pp, v in zip(m.rv_config, r['planets'])})
+            if cfg['theta']:
+                out['lm'] = X @ jnp.stack([pv[k] for k in cfg['theta']])
+                det = det + out['lm']
+            if nl is not None:
+                f = jnp.broadcast_to(m.function(pv, inst, N), tt.shape)
+                det = det * f if cfg['multiplicative'] else det + f
+                out['function'] = f
+            out['model'] = det
+            if has_gp:
+                c = m.rv_components(pv, inst)
+                if G is None:
+                    g = m.gp_prediction(pv, inst, comp=c)
+                else:
+                    g = m.gp_predict(pv, inst, d['G'], d['rv'] - c['model'], c['variance'], G, std=False)
+                out['model'] = det + g
+                out['_deterministic'], out['_gp'] = det, g
+            return out
 
-        key = ('rv', inst, fkey, None if t is None else int(tt.size))
-        out = self._run(key, one, x, int(tt.size) * (len(m.rv_config) + 2))
-        comps = dict(keplerian=out[1], trend=out[2], mu=out[3])
-        comps.update({f'p{pp["n"]}': v for pp, v in zip(m.rv_config, out[4:])})
-        return self._output(out[0], comps, single, return_samples, return_err, alpha, return_components)
+        n = int(tt.size)
+        cost = n * (len(m.rv_config) + 4) + (npts * n if has_gp else 0) \
+            + (npts * npts if has_gp and cfg['gp'] not in _gp.QUASISEP else 0)
+        key = ('rv', inst, fkey, None if t is None else n, has_gp)
+        samples, comps = self._split(self._run_dict(key, one, x, cost))
+        return self._finish(inst, samples, comps, has_gp, single, return_samples, return_err, alpha,
+                            return_components)

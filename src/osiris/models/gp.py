@@ -1,4 +1,4 @@
-"""juliet's GP kernels of light curves, in tinygp.
+"""juliet's GP kernels of light curves and radial velocities, in tinygp.
 
 The kernel of a dataset is chosen by the names of its ``GP_`` priors, as in
 juliet (``juliet.fit.gaussian_process``), and parametrised as juliet
@@ -134,11 +134,13 @@ def _sho(S0, Q, w0):
     return q.SHO(omega=w0, quality=Q, sigma=jnp.sqrt(S0 * w0 * Q))
 
 
-def build_kernel(name, p):
+def build_kernel(name, p, sigma_factor=1e-6):
     """tinygp kernel of juliet kernel ``name`` for variable values ``p`` ({variable: value}).
 
     For the george kernels the regressor scaling is part of the input
-    (:func:`scale_input`); the kernel returned works on scaled inputs.
+    (:func:`scale_input`); the kernel returned works on scaled inputs, and
+    their ``sigma`` is multiplied by ``sigma_factor`` (juliet's: 1e-6 for light
+    curves, where ``sigma`` is in ppm; 1 for radial velocities).
     """
     from tinygp import kernels
     from tinygp.kernels import quasisep as q
@@ -170,7 +172,7 @@ def build_kernel(name, p):
     if name == 'CeleriteTwoSHOKernel':
         return (_sho(p['S01'], p['Q1'], 2. * jnp.pi / p['rho1'])
                 + _sho(p['S02'], p['Q2'], 2. * jnp.pi / p['rho2']))
-    amp = (1e-6 * p['sigma']) ** 2
+    amp = (sigma_factor * p['sigma']) ** 2
     if name in ('SEKernel', 'M32Kernel'):
         # george's ConstantKernel in n dimensions is n exp(log_constant): juliet's amplitude is
         # n (1e-6 sigma)^2 for n regressors

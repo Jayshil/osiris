@@ -356,9 +356,13 @@ def test_load_inputs_and_checks(tmp_path):
         osiris.load(priors=_sampler_priors(), t_lc={'V_1': t}, y_lc={'V_1': y}, yerr_lc={'V_1': e})
     with pytest.raises(ValueError, match='linear regressor'):
         _load(priors=dict(pri1, theta1_V1=('uniform', [-1, 1])), linear_regressors_lc={'V1': X})
-    with pytest.raises(NotImplementedError, match='radial velocities'):
-        osiris.load(priors=_sampler_priors(), t_rv={'H': t}, y_rv={'H': y}, yerr_rv={'H': e},
-                    GP_regressors_rv={'H': t})
+    rvp = {'K_p1': ('uniform', [0., 10.]), 'P_p1': ('fixed', 3.), 't0_p1': ('fixed', T0), 'mu_H': ('fixed', 0.),
+           'sigma_w_H': ('fixed', 1.), 'ecc_p1': ('fixed', 0.), 'omega_p1': ('fixed', 90.)}
+    with pytest.raises(ValueError, match='GP_regressors_rv'):
+        osiris.load(priors=dict(rvp, GP_sigma_H=('loguniform', [0.1, 10.]), GP_rho_H=('loguniform', [1., 10.])),
+                    t_rv={'H': t}, y_rv={'H': y}, yerr_rv={'H': e})
+    with pytest.raises(osiris.MissingPriorError, match='GP_sigma_H'):
+        osiris.load(priors=rvp, t_rv={'H': t}, y_rv={'H': y}, yerr_rv={'H': e}, GP_regressors_rv={'H': t})
     with pytest.warns(UserWarning, match='not supersampled'):
         tl = T0 + np.arange(-0.2, 0.2, 0.01)
         _load(lc=(tl, np.ones(tl.size), np.full(tl.size, 1e-3)))
@@ -389,9 +393,19 @@ def test_input_files_round_trip(tmp_path):
                K_p1=('uniform', [0., 100.]), mu_H=('uniform', [-10, 10]), sigma_w_H=('loguniform', [1e-2, 10]))
     rvt = T0 + np.sort(rng.uniform(0, 30, 20))
     rv = dict(t_rv={'H': rvt}, y_rv={'H': rng.normal(0, 3, 20)}, yerr_rv={'H': np.full(20, 2. / 3.)})
+    # RV systematics: a linear model and a GP on an unsorted activity index (fitted in its order)
+    act = rng.normal(0, 1, 20)
+    pri.update(theta0_H=('uniform', [-1, 1]), GP_sigma_H=('loguniform', [0.1, 10.]),
+               GP_rho_H=('loguniform', [0.1, 10.]))
+    rvx = dict(linear_regressors_rv={'H': rng.normal(0, 1, 20) * np.pi}, GP_regressors_rv={'H': act})
     ds = osiris.load(priors=pri, t_lc={'V1': t}, y_lc={'V1': y}, yerr_lc={'V1': e},
-                     linear_regressors_lc={'V1': X}, GP_regressors_lc={'V1': G}, out_folder=str(tmp_path), **rv)
-    for f in ('lc.txt', 'rvs.txt', 'priors.txt', 'LM_lc_regressors.txt', 'GP_lc_regressors.txt'):
+                     linear_regressors_lc={'V1': X}, GP_regressors_lc={'V1': G}, out_folder=str(tmp_path),
+                     **rv, **rvx)
+    assert np.array_equal(ds.index_rv['H'], np.argsort(act, kind='stable'))
+    assert np.array_equal(ds.rvs['H']['t'], rvt[ds.index_rv['H']]) and np.all(np.diff(ds.rvs['H']['G']) >= 0)
+    assert ds.model().rv_inst_config['H']['gp'] == 'CeleriteMaternKernel'
+    for f in ('lc.txt', 'rvs.txt', 'priors.txt', 'LM_lc_regressors.txt', 'GP_lc_regressors.txt',
+              'LM_rv_regressors.txt', 'GP_rv_regressors.txt'):
         assert os.path.isfile(tmp_path / f), f
     back = osiris.load(input_folder=str(tmp_path))
     assert back.fingerprint() == ds.fingerprint()
@@ -401,14 +415,14 @@ def test_input_files_round_trip(tmp_path):
                            for k, v in ds.priors.items()}
     for k in ('t', 'y', 'e', 'X', 'G'):
         assert np.array_equal(back.data['V1'][k], ds.data['V1'][k]), k
-    for k in ('t', 'rv', 'err'):
-        assert np.array_equal(back.rvs['H'][k], ds.rvs['H'][k])
+    for k in ('t', 'rv', 'err', 'X', 'G'):
+        assert np.array_equal(back.rvs['H'][k], ds.rvs['H'][k]), k
     # juliet's lc.dat format: linear regressors in the columns after the instrument
     with open(tmp_path / 'juliet_lc.dat', 'w') as f:
         for i in range(t.size):
             f.write(f'{t[i]:.10f} {y[i]:.10f} {e[i]:.10f} V1 {X[i, 0]:.10f} {X[i, 1]:.10f}\n')
     jd = osiris.load(priors=str(tmp_path / 'priors.txt'), lcfilename=str(tmp_path / 'juliet_lc.dat'),
-                     GPlceparamfile=str(tmp_path / 'GP_lc_regressors.txt'), **rv)
+                     GPlceparamfile=str(tmp_path / 'GP_lc_regressors.txt'), **rv, **rvx)
     assert np.allclose(jd.data['V1']['X'], X, rtol=0, atol=1e-10) and jd.data['V1']['G'].ndim == 1
 
 
@@ -465,8 +479,11 @@ def test_fit_errors_before_the_folder_is_touched(tmp_path):
         ds.fit(sampler='blackjax-nss', dynesty_bound='multi')
     with pytest.raises(ValueError, match='Unknown sampler'):
         ds.fit(sampler='dynesty')
-    with pytest.raises(NotImplementedError, match='TTV'):
-        _load(priors=dict(_sampler_priors(), dt_p1_V1_1=('normal', [0., 0.01])))
+    with pytest.raises(NotImplementedError, match='catwoman'):
+        _load(priors=dict(_sampler_priors(), phi_p1=('uniform', [0., 90.])))
+    with pytest.raises(ValueError, match='one TTV parametrisation'):
+        _load(priors=dict(_sampler_priors(), dt_p1_V1_1=('normal', [0., 0.01]),
+                          T_p1_V1_2=('normal', [0., 0.01])))
     assert not os.path.isfile(tmp_path / 'fit.json')
 
 
@@ -567,6 +584,73 @@ def test_rv_evaluate_against_juliet(tmp_path, monkeypatch):
     assert np.max(np.abs(ref[0] - out[0])) < 1e-8
     for k in ('p1', 'p2', 'keplerian', 'trend', 'mu'):
         assert np.max(np.abs(np.asarray(ref[1][k]) - out[1][k])) < 1e-8, k
+
+
+@pytest.mark.reference
+def test_rv_gp_and_linear_evaluate_against_juliet(tmp_path, monkeypatch):
+    """``results.rv.evaluate`` of an RV instrument with a linear model and a quasi-periodic GP
+    against juliet's ``evaluate_model``: at the data (band, components, juliet's
+    deterministic/GP split) and at other times; the residuals and the noise table."""
+    juliet = pytest.importorskip('juliet')
+    import radvel.kepler
+    from test_models import _converged_kepler, _rv_data
+    monkeypatch.setattr(radvel.kepler, 'kepler', _converged_kepler)
+    rng = np.random.default_rng(4)
+    t, rv, err = _rv_data(seed=8, n=50)
+    X = rng.normal(0, 1, (t.size, 2))
+    rv = rv + 6. * np.sin(2 * np.pi * (t - T0) / 11.) + X @ np.array([1.5, -0.5])
+    pri = {'P_p1': ('normal', [3., 0.001]), 't0_p1': ('normal', [T0, 0.01]), 'K_p1': ('uniform', [20., 40.]),
+           'ecc_p1': ('uniform', [0., 0.4]), 'omega_p1': ('uniform', [0., 360.]),
+           'mu_H': ('uniform', [-10., 20.]), 'sigma_w_H': ('loguniform', [0.1, 10.]),
+           'theta0_H': ('uniform', [-5., 5.]), 'theta1_H': ('uniform', [-5., 5.]),
+           'GP_B_H': ('loguniform', [1., 100.]), 'GP_L_H': ('loguniform', [2., 50.]),
+           'GP_Prot_H': ('loguniform', [5., 30.]), 'GP_C_H': ('loguniform', [0.01, 10.])}
+    data = dict(t_rv={'H': t}, y_rv={'H': rv}, yerr_rv={'H': err})
+    ds = osiris.load(priors=pri, linear_regressors_rv={'H': X}, GP_regressors_rv={'H': t}, **data)
+    fo = _draws_fit(ds)
+    jd = juliet.load(priors={k: {'distribution': v[0], 'hyperparameters': v[1]} for k, v in pri.items()},
+                     linear_regressors_rv={'H': X}, GP_regressors_rv={'H': t}, out_folder=str(tmp_path),
+                     verbose=False, **data)
+    jr = sys.modules['juliet.fit'].model(jd, modeltype='rv', pl=0., pu=1., ecclim=1., ta=fo.model.ta,
+                                         log_like_calc=False)
+    post = dict(fo.posteriors['posterior_samples'])
+    n = len(post['loglike'])
+    kw = dict(instrument='H', parameter_values=post, all_samples=True)
+    ref = jr.evaluate_model(return_err=True, return_components=True, **kw)
+    out = fo.rv.evaluate(return_err=True, return_components=True, **kw)
+    tol = 1e-8
+    for a, b in zip(ref[:3], out[:3]):
+        assert np.max(np.abs(a - b)) < tol
+    assert set(ref[3]) | {'gp'} == set(out[3])
+    for k in ref[3]:
+        c = np.asarray(ref[3][k])
+        if c.ndim == 2:              # juliet 2.2.10 returns the RV 'lm' of every draw, not the median
+            c = np.median(c, axis=0)
+        assert np.max(np.abs(c - out[3][k])) < tol, k
+    for k in ('deterministic', 'GP'):
+        assert np.max(np.abs(jr.model['H'][k] - fo.rv.model['H'][k])) < tol, k
+    # other times (juliet 2.2.10 cannot: its RV linear model keeps the size of the data), checked
+    # at the data times through the same path
+    at_t = fo.rv.evaluate(t=t, GPregressors=t, LMregressors=X, return_components=True, **kw)
+    at_d = fo.rv.evaluate(return_components=True, **kw)
+    assert np.max(np.abs(at_t[0] - at_d[0])) < 1e-8
+    for k in at_d[1]:
+        assert np.max(np.abs(at_t[1][k] - at_d[1][k])) < 1e-8, k
+    tt = np.linspace(t.min() - 2., t.max() + 2., 60)
+    xt = rng.normal(0, 1, (tt.size, 2))
+    m, c = fo.rv.evaluate(t=tt, GPregressors=tt, LMregressors=xt, return_components=True, **kw)
+    assert m.shape == tt.shape and np.allclose(c['lm'], np.median(
+        xt @ np.stack([post['theta0_H'], post['theta1_H']]), axis=1))
+    with pytest.raises(ValueError, match='LMregressors'):
+        fo.rv.evaluate('H', t=tt, GPregressors=tt)
+    with pytest.raises(ValueError, match='GPregressors'):
+        fo.rv.evaluate('H', t=tt, LMregressors=xt)
+    # residuals: data minus the full model (with the GP), and the noise table
+    r = fo.rv_residuals('H', nsamples=None)
+    assert np.max(np.abs(r['model'] - fo.rv.evaluate('H', all_samples=True))) < 1e-12
+    assert np.allclose(r['resid'], r['rv'] - r['model']) and 'gp' in r and np.all(np.diff(r['t']) >= 0)
+    tab = fo.rv_noise(save=False)
+    assert tab['n'][0] == t.size and n == 30
 
 
 # ----------------------------------------------------------------------
@@ -699,6 +783,15 @@ def test_gp_fit_and_residuals(tmp_path):
     assert np.std(r['resid']) < 1.2 * 5e-4 / np.sqrt(2)
     back = osiris.fit.load(str(tmp_path))
     assert np.allclose(back.residuals('V1', nsamples=100)['model'], r['model'], atol=1e-12)
+    # the plots of a reloaded fit (Phase 4)
+    import matplotlib
+    matplotlib.use('Agg')
+    pl = back.plots(N=100)
+    pl.full_model_lc(save=True)
+    pl.plot_gp()
+    pl.plot_corner(save=True)
+    assert os.path.isfile(tmp_path / 'full_model_V1.png') and os.path.isfile(tmp_path / 'corner_plot.png')
+    matplotlib.pyplot.close('all')
     m, c = res.lc.evaluate('V1', return_components=True)
     # juliet's lc.model: medians of the deterministic model and of the GP (their sum is close
     # to, not equal to, the median of the full model)
@@ -723,6 +816,50 @@ def test_joint_transit_and_radial_velocity_fit(tmp_path):
     back = osiris.fit.load(str(tmp_path))
     assert np.allclose(back.rv_residuals('HARPS')['model'], r['model'])
     assert back.model.ta == res.model.ta
+
+
+@pytest.mark.slow
+def test_joint_fit_with_shared_rv_activity_gp(tmp_path):
+    """A transit and the RVs of two instruments with stellar activity (a Matern-3/2 GP whose
+    amplitude and timescale the two instruments share, each with its own realisation): one
+    posterior column per shared hyperparameter, the truth recovered, converged chains, and
+    the reloaded fit gives the same RV models."""
+    import jax
+    from tinygp import GaussianProcess
+    from osiris.models import gp as G, orbit
+    rng = np.random.default_rng(12)
+    truth = dict(K_p1=30., mu_HARPS=5., mu_ESPR=-3., GP_sigma_HARPS_ESPR=6., GP_rho_HARPS_ESPR=8.)
+    kern = G.build_kernel('CeleriteMaternKernel', dict(sigma=truth['GP_sigma_HARPS_ESPR'],
+                                                       rho=truth['GP_rho_HARPS_ESPR']))
+    rvs = {}
+    for i, (n, npts) in enumerate((('HARPS', 60), ('ESPR', 45))):
+        t = T0 + np.sort(rng.uniform(0., 60., npts))
+        act = np.asarray(GaussianProcess(kern, jnp.asarray(t - T0)).sample(jax.random.PRNGKey(i + 1)))
+        kep = np.asarray(orbit.rv_keplerian(jnp.asarray(t), T0, 3., truth['K_p1'], 0., np.pi / 2))
+        rvs[n] = (t, kep + truth[f'mu_{n}'] + act + rng.normal(0, 2., npts), np.full(npts, 2.))
+    pri = dict(_sampler_priors(), K_p1=('uniform', [0., 100.]),
+               GP_sigma_HARPS_ESPR=('loguniform', [0.1, 100.]), GP_rho_HARPS_ESPR=('loguniform', [0.5, 100.]))
+    for n in rvs:
+        pri.update({f'mu_{n}': ('uniform', [-50., 50.]), f'sigma_w_{n}': ('loguniform', [0.01, 20.])})
+    t, y, e = _batman_lc(n=200)
+    ds = _load(tmp_path, priors=pri, lc=(t, y, e), t_rv={n: v[0] for n, v in rvs.items()},
+               y_rv={n: v[1] for n, v in rvs.items()}, yerr_rv={n: v[2] for n, v in rvs.items()},
+               GP_regressors_rv={n: v[0] for n, v in rvs.items()})
+    res = ds.fit(sampler='blackjax-nuts', **dict(SHORT, nchains=4, nwarmup=1000, nsamples=1000))
+    gp_names = [k for k in res.results.names if k.startswith('GP_')]
+    assert gp_names == ['GP_sigma_HARPS_ESPR', 'GP_rho_HARPS_ESPR']
+    d = res.diagnostics()
+    assert np.max(d['rhat']) < 1.05, d
+    tab = res.summary(save=False)
+    _within(tab, {k: truth[k] for k in ('K_p1', 'mu_HARPS', 'mu_ESPR')})
+    _within(tab, TRUTH)
+    for k in gp_names:
+        lo, hi = np.percentile(res.values(k), [0.5, 99.5])
+        assert lo < truth[k] < hi, (k, lo, hi)
+    r = res.rv_residuals('ESPR')
+    assert 'gp' in r and np.std(r['resid']) < 3.
+    back = osiris.fit.load(str(tmp_path))
+    assert np.allclose(back.rv_residuals('ESPR')['model'], r['model'])
 
 
 def test_fit_resumes_checkpoint(tmp_path, monkeypatch):
@@ -779,7 +916,10 @@ def test_nested_sampling_evidence_against_dynesty(tmp_path):
                      verbose=False)
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
-        dyn = jd.fit(sampler='dynesty', n_live_points=400)
+        # Seeded: over 5 seeds each, lnZ scattered by 0.49 (NSS) and 0.59 (dynesty) from run
+        # to run, twice their stated errors (0.22), so unseeded the test failed now and then
+        # (notes 3.10). Means: NSS 1316.49, dynesty 1316.79. With these seeds 1316.77, 1317.57.
+        dyn = jd.fit(sampler='dynesty', n_live_points=400, rstate=np.random.default_rng(0))
     lz, lze = dyn.posteriors['lnZ'], dyn.posteriors['lnZerr']
     assert abs(res.results.lnZ - lz) < 4 * np.hypot(res.results.lnZerr, lze) + 0.1, (res.results.lnZ, lz)
     for k in ('p_p1', 'b_p1', 'a_p1'):
