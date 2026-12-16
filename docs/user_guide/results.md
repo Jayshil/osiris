@@ -113,8 +113,25 @@ models of `N` posterior draws, computed once.
 | `plot_map`, `plot_map_summary`, `plot_disk`, `plot_hotspot`, `plot_lon_profile`, `plot_eclipse_signal` | planet maps |
 
 Every method returns its figures and axes, for you to adjust, and takes `save=True` to
-write PNG files into the output folder. The plots use osiris's style; the figures are
-ordinary Matplotlib figures.
+write PNG files (200 dpi) into the output folder. The figures are ordinary Matplotlib
+figures, drawn with osiris's style whatever your Matplotlib settings.
+
+To give your own figures the same look, apply the style and use the colours of the fit
+plots:
+
+```python
+from osiris.style import DATA, MODEL, BAND, use_style
+
+use_style()                                   # osiris's rcParams for all later figures
+fig, ax = plt.subplots()
+ax.plot(t, y, '.', color=DATA)                # data points
+ax.fill_between(t, lo, up, color=BAND, alpha=0.5)
+ax.plot(t, model, color=MODEL, lw=2)          # model
+```
+
+After `use_style()`, `'C0'` ... `'C7'` are osiris's colour-blind-friendly palette
+(`osiris.style.PALETTE`). In Jupyter, `%config InlineBackend.figure_format = 'retina'`
+shows the figures at twice the resolution.
 
 ## Model comparison
 

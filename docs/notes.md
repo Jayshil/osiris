@@ -1044,3 +1044,35 @@ tutorials.
 - Docstring fix: the `Returns` block of `Plots.phase_folded_lc` (a literal across a line
   break broke the reST).
 - Build: no warnings by default; with `-n`, only references to undocumented helpers.
+- (Asked after the first version.) Figures at twice the resolution (inline backend
+  `retina`, set in each notebook's hidden setup cell; the pages keep the display size
+  from the image metadata), and the tutorials' own figures in the plotting tool's style:
+  `osiris.style.use_style()` and the fit-plot colours, now public in `osiris.style` as
+  `DATA`, `MODEL`, `BAND` (`plots.py` takes them from there; values unchanged).
+  Notebooks: 4.5 MB in all.
+- (Asked next.) `full_model_lc` plots times relative to the floor of the first BJD
+  (`Time [BJD_TDB - N]`), as `plot_rv`, `full_model_rv` and `plot_gp` already did (the
+  axis showed 2.46001300 ... with a 1e6 multiplier). `tests/test_plots.py`: 8 passed.
+- `import osiris` imports `tqdm.auto` with its "IProgress not found" TqdmWarning
+  silenced: numpyro and blackjax import it for their progress bars, and in Jupyter
+  without ipywidgets it warned at the first fit (even with `progress=False`) before
+  falling back to text bars, which work. Checked in a kernel without ipywidgets: no
+  warning, numpyro's text bars shown; `import tqdm.auto` alone still warns there.
+- (Asked next: no progress bars while fitting.) The tutorials passed `progress=False`,
+  and without blackjax's optional `jaxtap`, `blackjax-nuts` printed only one line per
+  stage. Now `blackjax[progress]` (jax-tap, tqdm) is a core dependency and the
+  `progress` extra is gone. `samplers/nuts.py` draws its own bar (`_Bar`, fed by
+  `jaxtap.record` on the outermost scan; a thread redraws it): one bar for the whole
+  warmup and one for all the draws. blackjax's own `progress_bar` resets at each scan,
+  so with checkpoints (draws in 10 chunks) it showed ten 100-step bars and no overall
+  time left; with `chain_method='sequential'` it restarted for each chain. The caller
+  sets the bar's `offset` before each compiled call, and the sequential paths now wait
+  for each chain (`block_until_ready`) so the offset matches. Without jaxtap, or if
+  the bar cannot start, it prints one line per stage as before; chunked draws without a
+  bar (numpyro-nuts with checkpoints) print a line after each chunk. Cost on tutorial
+  1's fit: 33.3 s without bars against 33.9 s with them. Same draws with and without.
+  The Ctrl-C test now interrupts in `_sample_chunks`, which calls `_stage` only once.
+  Tutorial 01 shows the bars; the notebooks keep only the final state of each `\r`
+  line (as a terminal shows it).
+- `docs/_static/custom.css`: wide notebook tables (astropy `summary()`, `noise()`)
+  scroll sideways with a scroll bar, compact and striped; text outputs scroll too.

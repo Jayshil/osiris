@@ -19,12 +19,12 @@ import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.gridspec as gd
 
-from .style import styled, INK2, MUTED, PALETTE, WIDTH
+from .style import styled, INK2, MUTED, PALETTE, WIDTH, DATA, MODEL, BAND
 from .utils import t14, pipe_mad, lcbin, fake_allan_deviation, corner_plot, get_phases, bin_data
 
 __all__ = ['Plots']
 
-_DATA, _MODEL, _BAND = '#86b6ef', '#184f95', '#eb6834'
+_DATA, _MODEL, _BAND = DATA, MODEL, BAND
 _BINNED = dict(fmt='o', c=_MODEL, elinewidth=2, capthick=2, capsize=3, mfc='white', zorder=100)
 
 
@@ -250,6 +250,9 @@ class Plots(object):
         for ins in instruments:
             o = self.idx_time_sort[ins]
             tim, fl, fle = self.times[ins][o], self.flux[ins][o], self.errs[ins][o]
+            # BJDs are plotted relative to the floor of the first time, as in the other plots
+            tref = float(np.floor(tim.min())) if tim.min() > 1e4 else 0.
+            tim = tim - tref
             samples, med, up, lo, _ = self.models_all_ins[ins]
             med, up, lo, samples = med[o], up[o], lo[o], samples[:, o]
             fig = plt.figure(figsize=(9, 5.4))
@@ -271,7 +274,7 @@ class Plots(object):
                          color=_DATA)
             ax2.axhline(y=0.0, c='black', ls='--', zorder=100)
             ax2.set_ylabel('Residuals [ppm]')
-            ax2.set_xlabel(r'Time [BJD$_\mathrm{TDB}$]')
+            ax2.set_xlabel(rf'Time [BJD$_\mathrm{{TDB}}$ - {tref:.0f}]' if tref else 'Time')
             ax2.set_xlim(np.min(tim), np.max(tim))
             all_fig.append(fig)
             all_axs1.append(ax1)

@@ -13,8 +13,8 @@ import matplotlib.pyplot as plt
 from cycler import cycler
 from matplotlib import font_manager
 
-__all__ = ['STYLE', 'WIDTH', 'PALETTE', 'INK', 'INK2', 'MUTED', 'use_style', 'styled',
-           'colorbar']
+__all__ = ['STYLE', 'WIDTH', 'PALETTE', 'INK', 'INK2', 'MUTED', 'DATA', 'MODEL', 'BAND',
+           'use_style', 'styled', 'colorbar']
 
 #: Default figure width (inches): about the width of a documentation page or
 #: a notebook cell at 100 dpi, so that the fonts are shown near their size.
@@ -29,6 +29,10 @@ PALETTE = ['#2a78d6', '#eb6834', '#1baf7a', '#eda100', '#e87ba4', '#008300', '#6
 
 #: Text and axes ink: primary, secondary (data points, ticks) and muted (references).
 INK, INK2, MUTED = '#0b0b0b', '#52514e', '#898781'
+
+#: Colours of the fit plots (:mod:`osiris.plots`): data points, the model (and binned
+#: points), and its credible band. Use them to match your own figures to osiris's.
+DATA, MODEL, BAND = '#86b6ef', '#184f95', '#eb6834'
 
 
 

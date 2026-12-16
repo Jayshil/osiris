@@ -1244,17 +1244,18 @@ def test_nuts_checkpoint_keyboard_interrupt(tmp_path, monkeypatch):
     ref = run_sampler(m, 'blackjax-nuts', **dict(CK, checkpoint_every=None))
     folder = str(tmp_path / 'ck')
     os.makedirs(folder)
-    real, calls = nuts._stage, [0]
+    real, calls = nuts._sample_chunks, [0]
 
-    def stage(label, *a, **k):            # Ctrl-C in the fourth chunk of draws
-        if label.startswith('sampling'):
+    def sample_chunks(run_chunk, *a, **k):  # Ctrl-C in the fourth chunk of draws
+        def chunk(*b):
             calls[0] += 1
             if calls[0] == 4:
                 raise KeyboardInterrupt
-        return real(label, *a, **k)
+            return run_chunk(*b)
+        return real(chunk, *a, **k)
 
     with monkeypatch.context() as mp:
-        mp.setattr(nuts, '_stage', stage)
+        mp.setattr(nuts, '_sample_chunks', sample_chunks)
         with pytest.raises(KeyboardInterrupt):
             run_sampler(m, 'blackjax-nuts', checkpoint=folder, **dict(CK, checkpoint_every=1e9))
     from osiris.samplers.checkpoint import Checkpoint

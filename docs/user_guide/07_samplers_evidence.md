@@ -18,6 +18,30 @@ coordinates (bounded parameters through a logistic map), so chains never hit a
 prior boundary. juliet's sampler options (`dynesty_*`, `nthreads`, ...) raise a
 `TypeError`.
 
+## Progress while it runs
+
+With `progress=True` (the default), a fit says what it is doing as it goes:
+
+| sampler | shows |
+| --- | --- |
+| `blackjax-nuts` | a line for the search of the posterior maximum, then one progress bar for the warmup and one for the draws (all chains, steps per second, time left) |
+| `numpyro-nuts` | numpyro's progress bar; with checkpoints, a line after each tenth of the draws |
+| `blackjax-nss` | a line every 30 s: steps, `ln Z` and the remaining `dlogz` (the run stops below the `dlogz` option) |
+| `blackjax-smc` | a line every 30 s: steps and the tempering exponent beta (the run stops at 1) |
+
+```text
+blackjax-nuts: posterior maximum from 8 starts
+warmup: 100%|██████████| 1000/1000 [00:17<00:00, 56.9step/s]
+sampling: 100%|██████████| 1000/1000 [00:09<00:00, 105.2step/s]
+```
+
+The first steps of the warmup include compiling the model, so its time left settles
+after a few seconds; the draws are usually faster per step than the warmup. With
+chains run one after another (`chain_method='sequential'`), a bar counts the steps of
+all chains. `progress=False` turns all of it off.
+
+## The samplers in more detail
+
 **NUTS** starts at the posterior maximum (L-BFGS from the prior centre and
 `nstart - 1` prior draws) and samples in coordinates whitened by the Laplace
 approximation there; this makes it fast and robust on correlated transit

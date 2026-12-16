@@ -22,13 +22,14 @@ be called `osiris-exo` on PyPI; in Python it is always `import osiris`.
 | extra | what it adds |
 | --- | --- |
 | `plots` | `corner`, for {meth}`~osiris.plots.Plots.plot_corner` |
-| `progress` | progress bars for blackjax samplers |
 | `test` | `pytest` and the reference packages of the tests (juliet, batman, radvel, celerite, george, dynesty) |
 | `docs` | Sphinx and the extensions that build this documentation |
 
 Combine them as `pip install -e ".[plots,test]"`.
 
-In Jupyter, progress bars also need `ipywidgets`.
+Progress bars come with the base install (blackjax's `progress` extra, which brings
+`jax-tap` and `tqdm`). In Jupyter they are text; with `ipywidgets` installed they are
+widgets.
 
 ### Dependencies
 

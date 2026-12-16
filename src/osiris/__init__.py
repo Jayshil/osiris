@@ -29,6 +29,19 @@ import jax
 
 jax.config.update('jax_enable_x64', True)
 
+import warnings as _warnings  # noqa: E402
+
+# numpyro and blackjax draw their progress bars with tqdm.auto. In Jupyter without
+# ipywidgets, importing tqdm.auto warns ("IProgress not found") and falls back to text
+# progress bars, which work. Import it here without that warning; the module is then
+# cached, so the samplers' own imports do not warn either.
+with _warnings.catch_warnings():
+    _warnings.filterwarnings('ignore', message='IProgress not found')
+    try:
+        import tqdm.auto as _tqdm_auto  # noqa: F401, E402
+    except ImportError:
+        pass
+
 from importlib.metadata import version as _version, PackageNotFoundError  # noqa: E402
 
 try:

@@ -3,6 +3,7 @@
 Ported from jstark ``jstark/fitting/jaxfit/samplers.py`` (commit 4b13bd2).
 """
 import contextlib
+import threading
 import time
 import warnings
 
@@ -17,19 +18,83 @@ __all__ = ['NUTS_CHUNKS']
 NUTS_CHUNKS = 10
 
 
-def _stage(label, opts, steps, name='blackjax-nuts'):
-    """blackjax's progress bar if its extra (jaxtap) is installed, else one line per stage."""
+class _Bar:
+    """Progress of one stage on a tqdm bar: steps done of ``total``, rate and time left.
+
+    jaxtap calls :meth:`step` on the host at each step of the outermost ``lax.scan`` traced
+    inside the stage; ``offset`` (set by the caller before each compiled call) places the
+    steps of one call (a chunk of draws, one chain) within the stage. A thread redraws the
+    bar, so the callback only stores a number and never raises (an exception there would
+    end the computation).
+    """
+
+    def __init__(self, label, total):
+        from tqdm.auto import tqdm
+        self.offset, self.done, self.total = 0, 0, total
+        self.bar = tqdm(total=total, desc=label, unit='step', dynamic_ncols=True)
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self._draw, daemon=True)
+        self.thread.start()
+
+    def step(self, event):
+        try:
+            self.done = min(self.total, max(self.done, self.offset + int(event.step) + 1))
+        except Exception:
+            pass
+
+    def _draw(self):
+        while not self.stop.wait(0.2):
+            if self.done != self.bar.n:
+                self.bar.n = self.done
+                self.bar.refresh()
+
+    def close(self, finished):
+        self.stop.set()
+        self.thread.join(timeout=2.)
+        if finished:
+            self.bar.n = self.total
+        self.bar.refresh()
+        self.bar.close()
+
+
+class _Lines:
+    """Without a bar: one line per stage (the bar's ``offset`` is ignored)."""
+    offset = 0
+
+
+@contextlib.contextmanager
+def _stage(label, opts, steps, name='blackjax-nuts', per=1):
+    """Shows the progress of one sampler stage (warmup, draws) while it runs; yields an
+    object whose ``offset`` the caller sets to the steps of the stage done before each call.
+
+    blackjax-nuts: a progress bar over all its steps (chains and chunks of draws included),
+    which needs jaxtap (a dependency of osiris, through ``blackjax[progress]``). Without it,
+    or if the bar cannot start, one line per stage, as for the other samplers. ``steps``:
+    of the whole stage, ``per`` of them for each step of a chain (chains in sequence).
+    """
     if not opts['progress']:
-        return contextlib.nullcontext()
-    try:
-        if name != 'blackjax-nuts':
-            raise ImportError
-        import jaxtap  # noqa: F401
-    except ImportError:
-        print(f'{name}: {label} ({opts["nchains"]} chains x {steps} steps)', flush=True)
-        return contextlib.nullcontext()
-    import blackjax
-    return blackjax.progress_bar(label=label)
+        yield _Lines()
+        return
+    bar = None
+    with contextlib.ExitStack() as stack:
+        if name == 'blackjax-nuts':
+            try:
+                import jaxtap
+                rec = jaxtap.record(select=lambda _: (), ops=('scan',), max_depth=0,
+                                    on_step=lambda e: bar.step(e))
+                bar = _Bar(label, steps)
+                stack.callback(lambda: bar.close(finished))
+                stack.enter_context(rec)
+            except Exception:           # no jaxtap, or a version that does not fit: lines
+                if bar is not None:
+                    bar.close(False)
+                stack.pop_all()
+                bar = None
+        if bar is None:
+            print(f'{name}: {label} ({opts["nchains"]} chains x {steps // per} steps)', flush=True)
+        finished = False
+        yield bar if bar is not None else _Lines()
+        finished = True
 
 
 def _chunks(ndraw, ck):
@@ -38,10 +103,12 @@ def _chunks(ndraw, ck):
     return [(a, min(a + n, ndraw)) for a in range(0, ndraw, n)]
 
 
-def _sample_chunks(run_chunk, state, ndraw, opts, ck, save, resume, label):
-    """Draws in chunks: ``run_chunk(state, a, b)`` -> ``(state, out)`` for draws ``a:b``, outputs
-    concatenated along the draw axis (axis 1). ``resume``: saved ``(state, done, outs, ts)``.
-    A checkpoint follows every chunk once due, and a Ctrl-C (the last finished chunk)."""
+def _sample_chunks(run_chunk, state, ndraw, opts, ck, save, resume, label, per=1):
+    """Draws in chunks: ``run_chunk(state, a, b, bar)`` -> ``(state, out)`` for draws ``a:b``,
+    outputs concatenated along the draw axis (axis 1). ``resume``: saved ``(state, done, outs,
+    ts)``. A checkpoint follows every chunk once due, and a Ctrl-C (the last finished chunk).
+    ``bar``: the progress of the draws (see :func:`_stage`), ``per`` steps a draw (the
+    number of chains, when they run one after another)."""
     done, outs, ts = 0, [], 0.
     if resume is not None:
         state, done, outs, ts = resume['state'], resume['done'], list(resume['outs']), resume['ts']
@@ -49,14 +116,16 @@ def _sample_chunks(run_chunk, state, ndraw, opts, ck, save, resume, label):
     t = time.time()
     progress = (state, done, outs)
     try:
-        for a, b in pieces:
-            with _stage(f'sampling {b}/{ndraw}' if ck is not None else 'sampling', opts,
-                        b - a, label):
-                st, o = run_chunk(progress[0], a, b)
+        with _stage('sampling', opts, per * (ndraw - done), label, per) as bar:
+            for a, b in pieces:
+                bar.offset = per * (a - done)
+                st, o = run_chunk(progress[0], a, b, bar)
                 o = jax.block_until_ready(o)
-            progress = (st, b, progress[2] + [tuple(np.asarray(v) for v in o)])
-            if ck is not None and b < ndraw and ck.due():
-                save(state=progress[0], done=b, outs=progress[2], ts=ts + time.time() - t)
+                progress = (st, b, progress[2] + [tuple(np.asarray(v) for v in o)])
+                if isinstance(bar, _Lines) and opts['progress'] and len(pieces) > 1:
+                    print(f'  {b}/{ndraw} draws, {ts + time.time() - t:.0f} s', flush=True)
+                if ck is not None and b < ndraw and ck.due():
+                    save(state=progress[0], done=b, outs=progress[2], ts=ts + time.time() - t)
     except KeyboardInterrupt:
         if ck is not None and progress[1] > done:
             save(state=progress[0], done=progress[1], outs=progress[2], ts=ts + time.time() - t)
@@ -107,8 +176,11 @@ def _blackjax_nuts(logdens, z0, imm, opts, key, ck=None, resume=None, save=None)
                 state, step, inv = jax.block_until_ready(jax.jit(jax.vmap(warm))(kws, jnp.asarray(z0)))
         else:
             jw = jax.jit(warm)
-            with _stage('warmup', opts, nwarm):
-                res = jax.block_until_ready([jw(kws[i], jnp.asarray(z0[i])) for i in range(nch)])
+            res = []
+            with _stage('warmup', opts, nch * nwarm, per=nch) as bar:
+                for i in range(nch):    # one chain after another: wait for each (bar offset)
+                    bar.offset = i * nwarm
+                    res.append(jax.block_until_ready(jw(kws[i], jnp.asarray(z0[i]))))
             state, step, inv = jax.tree_util.tree_map(lambda *a: jnp.stack(a), *res)
         tw = time.time() - t
         if ck is not None:
@@ -116,21 +188,25 @@ def _blackjax_nuts(logdens, z0, imm, opts, key, ck=None, resume=None, save=None)
     if vec:
         sv = jax.jit(jax.vmap(sample))
 
-        def run_chunk(st, a, b):
+        def run_chunk(st, a, b, bar):
             return sv(st, step, inv, keys[:, a:b])
     else:
         sj = jax.jit(sample)
 
-        def run_chunk(st, a, b):
-            res = [sj(jax.tree_util.tree_map(lambda v: v[i], st), step[i],
-                      jax.tree_util.tree_map(lambda v: v[i], inv), keys[i, a:b]) for i in range(nch)]
+        def run_chunk(st, a, b, bar):
+            res, base = [], bar.offset
+            for i in range(nch):        # one chain after another: wait for each (bar offset)
+                bar.offset = base + i * (b - a)
+                res.append(jax.block_until_ready(sj(
+                    jax.tree_util.tree_map(lambda v: v[i], st), step[i],
+                    jax.tree_util.tree_map(lambda v: v[i], inv), keys[i, a:b])))
             return jax.tree_util.tree_map(lambda *v: jnp.stack(v), *res)
 
     def save_sampling(**kw):
         save(warm=(state, step, inv), tw=tw, sampling=kw)
 
     _, out, ts = _sample_chunks(run_chunk, state, ndraw, opts, ck, save_sampling,
-                                resume.get('sampling'), 'blackjax-nuts')
+                                resume.get('sampling'), 'blackjax-nuts', 1 if vec else nch)
     z, logd, div, nsteps, acc = out
     return dict(z=z, logdensity=logd, diverging=div, num_steps=nsteps, accept=acc,
                 step_size=np.asarray(step), time_warmup=tw, time_sampling=ts)
@@ -178,7 +254,7 @@ def _numpyro_nuts(logdens, z0, imm, opts, key, ck=None, resume=None, save=None):
             save(warm=state, tw=tw)
         mcmc.progress_bar = False
 
-        def run_chunk(st, a, b):
+        def run_chunk(st, a, b, bar):
             mcmc.num_samples = b - a
             mcmc.post_warmup_state = st
             mcmc.run(st.rng_key, init_params=st.z, extra_fields=fields)

@@ -149,7 +149,8 @@ def run_sampler(model, sampler, checkpoint=None, **options):
         ``dense_mass`` (True), ``chain_method`` (``'vectorized'``: all
         chains in one vmapped computation; ``'sequential'``), ``init``
         (``'map'``, ``'prior'``, a dict ``{name: value}`` or an array of
-        parameter values), ``nstart`` (8 optimiser starts), ``progress``.
+        parameter values), ``nstart`` (8 optimiser starts), ``progress`` (True:
+        progress bars for the warmup and the draws, steps per second and time left).
         ``blackjax-nss``: ``nlive`` (500), ``num_delete`` (nlive / 10
         replaced per step), ``num_inner_steps`` (5 x dimension slice steps
         per new point), ``dlogz`` (0.01), ``max_steps``, ``nsamples``

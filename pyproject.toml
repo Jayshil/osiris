@@ -20,14 +20,13 @@ dependencies = [
     "matplotlib",
     "jax>=0.12",
     "jaxoplanet>=0.2",
-    "blackjax>=1.7",
+    "blackjax[progress]>=1.7",      # [progress]: jax-tap and tqdm, the NUTS progress bars
     "numpyro>=0.22",
     "tinygp>=0.3",
 ]
 
 [project.optional-dependencies]
 plots = ["corner"]
-progress = ["blackjax[progress]"]
 # documentation (Sphinx, MyST-NB; the tutorial notebooks are stored with their outputs)
 docs = [
     "sphinx>=8",
