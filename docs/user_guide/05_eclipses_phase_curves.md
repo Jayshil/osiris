@@ -1,6 +1,7 @@
-# 5. Eclipses and phase curves
+# Eclipses and phase curves
 
-Script: [`examples/05_eclipse_phase_curve.py`](../../examples/05_eclipse_phase_curve.py),
+Tutorial: {doc}`/tutorials/05_eclipse_phase_curve`. Script:
+[`examples/05_eclipse_phase_curve.py`](https://github.com/Jayshil/osiris/blob/main/examples/05_eclipse_phase_curve.py),
 an eclipse with a detector ramp, and a full-orbit phase curve.
 
 ## Which model an instrument gets
@@ -22,7 +23,8 @@ priors are per planet and instrument: `fp_p1` for all instruments,
 
 ## Physical phase curves
 
-Script: [`examples/09_physical_phase_curves.py`](../../examples/09_physical_phase_curves.py).
+Tutorial: {doc}`/tutorials/06_physical_phase_curves`. Script:
+[`examples/09_physical_phase_curves.py`](https://github.com/Jayshil/osiris/blob/main/examples/09_physical_phase_curves.py).
 
 Reflection and thermal-emission models, switched on by their priors as in
 juliet. Each one gives the planet's flux relative to the star; the
@@ -109,7 +111,7 @@ results = dataset.fit(light_travel_delay=True, stellar_radius=0.95)
 NUTS does not jump between separated modes: if the eclipse time is uncertain
 by more than about an eclipse duration, separate solutions (or an inverted
 eclipse) can trap chains. Narrow `t_secondary` from independent information, or
-compare fits started in each mode by their evidence ([chapter 7](07_samplers_evidence.md)).
+compare fits started in each mode by their evidence ({doc}`07_samplers_evidence`).
 
 ## Ramps and other systematics
 

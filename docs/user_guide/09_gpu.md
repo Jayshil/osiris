@@ -1,4 +1,4 @@
-# 9. GPUs and speed
+# GPUs and speed
 
 ## GPUs
 
@@ -35,6 +35,8 @@ integrals), eclipse maps, and dense (george) GPs. Small RV fits gain little.
   multimodal posterior.
 
 ## Many fits at once
+
+Tutorial: {doc}`/tutorials/10_many_fits`.
 
 The wavelength bins of a spectrum, a planet in many sectors, injection and
 recovery tests: many fits of one model, with different data. `osiris.fit_many`

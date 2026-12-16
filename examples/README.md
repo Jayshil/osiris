@@ -17,6 +17,7 @@ Run them from this folder, e.g. `python 01_transit.py`. Times on a laptop CPU
 | [`08_ttvs_and_your_own_functions.py`](08_ttvs_and_your_own_functions.py) | TTVs, an extra log-likelihood term, an RV non-linear function | 1 min |
 | [`09_physical_phase_curves.py`](09_physical_phase_curves.py) | an optical phase curve: Lambertian reflection + kelp thermal emission, against Hu et al. (2015); a bandpass, BIC | 7 min |
 
-The [user guide](../docs/guide/README.md) explains each of them. A second run
+The [tutorials](../docs/tutorials/index.md) run them as notebooks, and the
+[user guide](../docs/user_guide/index.md) explains each topic. A second run
 of a script loads its saved fits instead of sampling again; delete
 `output/<name>` to sample again.

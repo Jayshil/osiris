@@ -13,14 +13,14 @@ dataset = juliet.load(priors=priors, t_lc=t, y_lc=f, yerr_lc=e, out_folder='fit'
 results = dataset.fit(sampler='dynesty')
 # osiris
 dataset = osiris.load(priors=priors, t_lc=t, y_lc=f, yerr_lc=e, out_folder='fit')
-results = dataset.fit(sampler='blackjax-nuts')     # or 'blackjax-nss' for ln Z
+results = dataset.fit(sampler='blackjax-nuts')     # or 'blackjax-nss', 'blackjax-smc' for ln Z
 ```
 
 ## What differs
 
 | | juliet | osiris |
 | --- | --- | --- |
-| samplers | dynesty, MultiNest, UltraNest, emcee, zeus | NUTS (blackjax, numpyro), nested slice sampling (blackjax); juliet's sampler options raise a `TypeError` |
+| samplers | dynesty, MultiNest, UltraNest, emcee, zeus | NUTS (blackjax, numpyro), nested slice sampling and adaptive tempered SMC (blackjax); juliet's sampler options raise a `TypeError` |
 | missing priors | an error at the first missing name, or a default | `MissingPriorError` listing all of them, with suggestions (`err.suggested`) |
 | missing `fp_` of an eclipse | 100 ppm | an error |
 | normalisation | none | none (`standardise_lm=True` standardises linear regressors on request) |
@@ -52,8 +52,8 @@ results = dataset.fit(sampler='blackjax-nuts')     # or 'blackjax-nss' for ln Z
 
 ## What is new
 
-NUTS with whitened coordinates, checkpoints and resume, eclipse maps,
+NUTS with whitened coordinates, sequential Monte Carlo, checkpoints and resume, eclipse maps,
 two-SHO and SHO-rho kernels, log-normal priors, exponential ramps, shared GP
 hyperparameters, importance-sampling evidence and BIC
 (`model_comparison`), `summary` with derived quantities, `noise`,
-`residuals`, RV plots, and GPU support.
+`residuals`, RV plots, GPU support, and many fits at once (`osiris.fit_many`).

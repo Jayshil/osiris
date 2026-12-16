@@ -28,6 +28,15 @@ dependencies = [
 [project.optional-dependencies]
 plots = ["corner"]
 progress = ["blackjax[progress]"]
+# documentation (Sphinx, MyST-NB; the tutorial notebooks are stored with their outputs)
+docs = [
+    "sphinx>=8",
+    "myst-nb>=1.1",
+    "furo",
+    "sphinx-copybutton",
+    "sphinx-design",
+    "corner",
+]
 # reference packages of the tests (juliet, batman, radvel, celerite, george, dynesty)
 test = [
     "pytest",

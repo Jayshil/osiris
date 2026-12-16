@@ -1,6 +1,7 @@
-# 7. Samplers and the evidence
+# Samplers and the evidence
 
-Script: [`examples/07_samplers_evidence.py`](../../examples/07_samplers_evidence.py),
+Tutorial: {doc}`/tutorials/08_model_comparison`. Script:
+[`examples/07_samplers_evidence.py`](https://github.com/Jayshil/osiris/blob/main/examples/07_samplers_evidence.py),
 does an RV model need a linear trend?
 
 ## The samplers

@@ -376,8 +376,10 @@ class Plots(object):
 
         Returns
         -------
-        One figure: ``fig, ax1, ax2, ax3, ax4``; otherwise lists ``figs_all, axs1_all,
-        axs2_all, axs3_all, axs4_all`` (``ax3``, ``ax4``: phase-curve panels, or None).
+        tuple
+            With one figure, ``fig, ax1, ax2, ax3, ax4``; otherwise lists
+            ``figs_all, axs1_all, axs2_all, axs3_all, axs4_all`` (``ax3``, ``ax4``:
+            phase-curve panels, or None).
         """
         instruments = self._instruments(instruments)
         if one_plot is None:

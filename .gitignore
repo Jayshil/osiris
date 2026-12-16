@@ -227,3 +227,7 @@ __marimo__/
 Thumbs.db
 # outputs of the example scripts
 examples/output/
+
+# documentation build and the fits written by the tutorial notebooks
+docs/_build/
+docs/tutorials/fits/

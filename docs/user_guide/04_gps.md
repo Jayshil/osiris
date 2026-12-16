@@ -1,6 +1,7 @@
-# 4. Gaussian processes
+# Gaussian processes
 
-Script: [`examples/04_gaussian_processes.py`](../../examples/04_gaussian_processes.py),
+Tutorial: {doc}`/tutorials/04_gaussian_processes`. Script:
+[`examples/04_gaussian_processes.py`](https://github.com/Jayshil/osiris/blob/main/examples/04_gaussian_processes.py),
 a transit with stellar variability, and RVs from two spectrographs with one
 activity GP whose hyperparameters they share.
 

@@ -1,0 +1,73 @@
+# Installation
+
+osiris needs Python 3.11 or later. It is in development (version 0.1.0.dev0) and not yet
+on PyPI; install it from a clone of the repository.
+
+## With conda and pip
+
+```bash
+conda create -n osiris python=3.13
+conda activate osiris
+
+git clone https://github.com/Jayshil/osiris.git
+cd osiris
+pip install -e ".[plots]"
+```
+
+`-e` installs in editable mode, so a `git pull` updates the package. The package will
+be called `osiris-exo` on PyPI; in Python it is always `import osiris`.
+
+### Optional extras
+
+| extra | what it adds |
+| --- | --- |
+| `plots` | `corner`, for {meth}`~osiris.plots.Plots.plot_corner` |
+| `progress` | progress bars for blackjax samplers |
+| `test` | `pytest` and the reference packages of the tests (juliet, batman, radvel, celerite, george, dynesty) |
+| `docs` | Sphinx and the extensions that build this documentation |
+
+Combine them as `pip install -e ".[plots,test]"`.
+
+In Jupyter, progress bars also need `ipywidgets`.
+
+### Dependencies
+
+osiris installs these with it: NumPy, SciPy, Astropy, Matplotlib, and the JAX ecosystem:
+[JAX](https://docs.jax.dev) (0.12 or later), [jaxoplanet](https://jax.exoplanet.codes)
+(orbits and limb-darkened transits), [blackjax](https://blackjax-devs.github.io/blackjax/)
+and [numpyro](https://num.pyro.ai) (samplers) and [tinygp](https://tinygp.readthedocs.io)
+(Gaussian processes).
+
+## GPUs
+
+osiris is JAX code: with JAX's GPU build the same scripts run on an NVIDIA GPU.
+
+```bash
+pip install "jax[cuda12]"
+python -c "import jax; print(jax.devices())"    # should list the GPU
+```
+
+Volta GPUs (V100) need CUDA 12. `JAX_PLATFORMS=cpu` forces the CPU. osiris computes in
+double precision: data-centre GPUs (V100, A100, H100) are fast in it, consumer GPUs much
+less so. See {doc}`user_guide/09_gpu`.
+
+## Check the installation
+
+```python
+import osiris
+print(osiris.__version__)
+```
+
+Importing osiris switches JAX to double precision (`jax_enable_x64`). Full BJD times
+(about 2.46 million days, needed to a fraction of a second) and ppm-level signals need
+it. Import osiris **before** you trace any JAX function of your own, or call
+`jax.config.update('jax_enable_x64', True)` yourself first.
+
+From a clone, the quick tests take about 12 minutes:
+
+```bash
+pip install -e ".[test]"
+pytest
+```
+
+See {doc}`development` for the full test suites.

@@ -1,6 +1,7 @@
-# 6. Eclipse maps
+# Eclipse maps
 
-Script: [`examples/06_eclipse_map.py`](../../examples/06_eclipse_map.py), a
+Tutorial: {doc}`/tutorials/07_eclipse_mapping`. Script:
+[`examples/06_eclipse_map.py`](https://github.com/Jayshil/osiris/blob/main/examples/06_eclipse_map.py), a
 synthetic eclipse of a planet with an eastward hot spot, fitted with eigenmaps.
 
 During ingress and egress the star covers the planet's disk slice by slice, so

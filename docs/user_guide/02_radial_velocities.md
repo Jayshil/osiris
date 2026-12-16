@@ -1,6 +1,7 @@
-# 2. Radial velocities
+# Radial velocities
 
-Script: [`examples/02_radial_velocities.py`](../../examples/02_radial_velocities.py),
+Tutorial: {doc}`/tutorials/02_radial_velocities`. Script:
+[`examples/02_radial_velocities.py`](https://github.com/Jayshil/osiris/blob/main/examples/02_radial_velocities.py),
 two planets, two spectrographs, a linear trend.
 
 ## Data and priors

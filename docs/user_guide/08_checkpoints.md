@@ -1,4 +1,4 @@
-# 8. Checkpoints and output folders
+# Checkpoints and output folders
 
 ## What a folder holds
 

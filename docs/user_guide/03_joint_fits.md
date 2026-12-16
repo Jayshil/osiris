@@ -1,6 +1,7 @@
-# 3. Joint transit and RV fits
+# Joint transit and RV fits
 
-Script: [`examples/03_joint_transit_rv.py`](../../examples/03_joint_transit_rv.py).
+Tutorial: {doc}`/tutorials/03_joint_fit`. Script:
+[`examples/03_joint_transit_rv.py`](https://github.com/Jayshil/osiris/blob/main/examples/03_joint_transit_rv.py).
 
 Give light curves and radial velocities to the same `load`: parameters with the
 same name are one parameter. The orbit (`P_p1`, `t0_p1`, `ecc_p1`, `omega_p1` or

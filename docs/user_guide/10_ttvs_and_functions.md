@@ -1,6 +1,7 @@
-# 10. TTVs and functions of your own
+# TTVs and functions of your own
 
-Script: [`examples/08_ttvs_and_your_own_functions.py`](../../examples/08_ttvs_and_your_own_functions.py).
+Tutorial: {doc}`/tutorials/09_ttvs_and_functions`. Script:
+[`examples/08_ttvs_and_your_own_functions.py`](https://github.com/Jayshil/osiris/blob/main/examples/08_ttvs_and_your_own_functions.py).
 
 ## Transit-timing variations
 

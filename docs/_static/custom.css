@@ -1,0 +1,3 @@
+/* Wide tables (parameter references, astropy tables in the tutorials) scroll instead of overflowing. */
+table.docutils { display: block; overflow-x: auto; }
+div.cell_output table { font-size: 0.8em; }

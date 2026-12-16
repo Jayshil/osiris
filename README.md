@@ -52,12 +52,17 @@ instruments on Keck and on the GTC.
 
 ## Documentation
 
-- [User guide](docs/guide/README.md): transits, radial velocities, joint fits,
-  GPs, eclipses and phase curves, eclipse maps, samplers and evidence,
-  checkpoints, GPUs and many fits at once, TTVs and functions of your own.
-- [Coming from juliet](docs/guide/juliet.md): what is the same and what differs.
-- [Examples](examples/README.md): scripts on synthetic data, a few minutes each.
-- [API reference](docs/api.md) (generated from the docstrings by `python docs/make_api.py`).
+The documentation is written for Read the Docs and built with Sphinx from
+[`docs/`](docs) (`pip install -e ".[docs]"`, then
+`sphinx-build -b html docs docs/_build/html`). On GitHub, start from:
+
+- [User guide](docs/user_guide/index.md): data and priors, the model, transits,
+  radial velocities, joint fits, GPs, eclipses and phase curves, eclipse maps, TTVs
+  and functions of your own, results, samplers and evidence, checkpoints, GPUs and
+  many fits at once, every parameter name, troubleshooting.
+- [Tutorials](docs/tutorials/index.md): notebooks on synthetic data, with their outputs.
+- [Coming from juliet](docs/juliet.md): what is the same and what differs.
+- [Examples](examples/README.md): the tutorials as scripts, a few minutes each.
 
 ## Install
 
