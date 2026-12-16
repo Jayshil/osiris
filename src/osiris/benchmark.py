@@ -9,7 +9,7 @@ white noise; made with batman), so nothing has to be downloaded. Three tests:
     vmapped over many parameter vectors (parallel chains).
 ``fit``
     A complete ``dataset.fit`` with each sampler (``--samplers``; NUTS by
-    default, ``blackjax-nss`` on request): optimiser start, warmup and
+    default, ``blackjax-nss`` and ``blackjax-smc`` on request): optimiser start, warmup and
     sampling time, R-hat and ESS.
 ``many``
     :func:`osiris.fit_many` of ``nfits`` light curves of one model (e.g. the
@@ -153,7 +153,7 @@ def _row(name, res, wall, extra=None):
     tab = res.diagnostics()
     row = dict(sampler=name, wall_s=wall, **{f'{k}_s': float(v) for k, v in res.timing.items()},
                nchains=int(res.nchains), ndraws=int(res.ndraws))
-    if res.nested:
+    if res.resampled:
         row.update(lnZ=float(res.lnZ), lnZerr=float(res.lnZerr))
     else:
         row.update(rhat_max=float(np.max(tab['rhat'])), ess_bulk_min=float(np.min(tab['ess_bulk'])),
@@ -168,7 +168,7 @@ def bench_fit(n, samplers, outdir, quick=False):
     rows = []
     for s in samplers:
         ds = dataset(n, os.path.join(outdir, f'fit_{s}'))
-        opts = ({} if s == 'blackjax-nss' else SHORT) if quick else {}
+        opts = ({} if s in ('blackjax-nss', 'blackjax-smc') else SHORT) if quick else {}
         t0 = time.perf_counter()
         f = ds.fit(sampler=s, overwrite=True, **dict(opts, progress=False))
         wall = time.perf_counter() - t0
@@ -177,7 +177,7 @@ def bench_fit(n, samplers, outdir, quick=False):
                                       p_p1=float(np.median(f.posteriors['posterior_samples']['p_p1']))))
         rows.append(row)
         tm = ', '.join(f'{k} {v:.1f}' for k, v in res.timing.items())
-        if res.nested:
+        if res.resampled:
             print(f'fit: {s:13s} {n} points: {wall:7.1f} s ({tm}); lnZ {row["lnZ"]:.2f} '
                   f'+- {row["lnZerr"]:.2f}', flush=True)
         else:
@@ -239,7 +239,7 @@ def main(argv=None):
     ap.add_argument('--widths', help='gradient: parameter vectors vmapped at once (default 1,16,128,1024)')
     ap.add_argument('--points', type=int, help='fit: light-curve length (default 5000)')
     ap.add_argument('--samplers', default='blackjax-nuts,numpyro-nuts',
-                    help='fit: samplers (blackjax-nuts, numpyro-nuts, blackjax-nss)')
+                    help='fit: samplers (blackjax-nuts, numpyro-nuts, blackjax-nss, blackjax-smc)')
     ap.add_argument('--nfits', type=int, help='many: fits (default 64)')
     ap.add_argument('--fit-points', type=int, help='many: points per fit (default 1000)')
     ap.add_argument('--batches', help="many: batch sizes, 'all' for all fits (default 1,8,all)")

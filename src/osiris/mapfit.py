@@ -307,13 +307,13 @@ class MapFit:
 
     def _apply_positivity(self, res):
         """Drop the draws with negative ``positive='reject'`` maps (``res.keep``), once. For
-        nested sampling also correct ``lnZ`` to the evidence with the prior restricted to
+        nested sampling and SMC also correct ``lnZ`` to the evidence with the prior restricted to
         positive maps: ``lnZ + ln(posterior fraction kept) - ln(prior fraction
         positive)``; the uncorrected values go to ``res.start['positive']``."""
         if not self._reject_maps() or res.keep is not None:
             return
         res.keep = self._positive_draws(res)
-        if not res.nested or res.lnZ is None or 'positive' in res.start:
+        if not res.resampled or res.lnZ is None or 'positive' in res.start:
             return
         n = res.keep.size
         fpost = res.nkept / n

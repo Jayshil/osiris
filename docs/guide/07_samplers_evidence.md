@@ -10,6 +10,7 @@ does an RV model need a linear trend?
 | `'blackjax-nuts'` | No-U-Turn sampler (blackjax) | `nchains` (4), `nwarmup` (1000), `nsamples` (1000 per chain), `seed` (0), `target_accept` (0.9), `max_tree_depth` (10), `dense_mass` (True), `chain_method` (`'vectorized'` or `'sequential'`), `init` (`'map'`, `'prior'` or `{name: value}`), `nstart` (8), `progress`, `checkpoint_every` (600 s) |
 | `'numpyro-nuts'` | the same with numpyro | the same |
 | `'blackjax-nss'` | nested slice sampling (blackjax): posterior and `ln Z` | `nlive` (500; juliet's `n_live_points` works), `num_delete`, `num_inner_steps`, `dlogz` (0.01), `max_steps`, `nsamples`, `seed`, `progress`, `checkpoint_every` |
+| `'blackjax-smc'` | adaptive tempered sequential Monte Carlo (blackjax): posterior and `ln Z` | `nparticles` (4000), `ngroups` (4), `target_ess` (0.9), `inner_kernel` (`'nuts'` or `'hmc'`), `num_mcmc_steps` (10), `max_tree_depth` (6), `num_integration_steps` (10, HMC), `target_accept` (0.65), `max_steps` (1000), `nsamples`, `seed`, `progress`, `checkpoint_every` |
 
 All of them sample the same prior as juliet's nested samplers, in unconstrained
 coordinates (bounded parameters through a logistic map), so chains never hit a
@@ -33,6 +34,24 @@ light curve, five seeds scattered by 0.49 against a stated 0.22 (juliet's
 dynesty did the same: 0.59 against 0.22). Treat differences in `ln Z` below
 about 1 as noise, or run a few seeds (`seed=`) and compare their spread.
 
+**Sequential Monte Carlo** (`blackjax-smc`) moves a cloud of particles from
+the prior to the posterior through tempered posteriors (`prior x
+likelihood^beta`, beta from 0 to 1), resampling them and moving them with NUTS
+at every temperature; the evidence is the product of the steps' mean weights.
+All particles move at once (vmapped), so it suits GPUs; on a CPU it is slower
+than nested sampling. The particles form `ngroups` independent runs, and
+`lnZerr` is their spread: measured, not a formula.
+
+On that test light curve (whose wide log-uniform jitter prior makes it hard
+for every sampler), a precise reference from importance sampling (200000
+proposals, Pareto k < 0.1) is `ln Z` = 1317.155 +- 0.015. Nested slice sampling
+averaged 0.67 below it, dynesty 0.37 below, and SMC runs of 1000 particles
+with the default settings 0.14 above (within their scatter). Settings with
+fewer particles per group or fewer temperatures (`target_ess` 0.5) came out 1 to
+1.7 low: SMC's estimate of `Z` is unbiased but skewed, so a noisy run is
+usually low in `ln Z`. Keep the defaults when the evidence matters; the
+posteriors agree with every setting.
+
 ## Model comparison
 
 ```python
@@ -40,7 +59,7 @@ mc = results.model_comparison()      # any fit
 mc['bic'], mc['aic'], mc['lnl_max']  # ln L_max refined with L-BFGS
 mc['lnZ_is'], mc['is_lnZerr']        # ln Z by importance sampling of the posterior draws
 mc['is_pareto_k']                    # > 0.7: the IS estimate is unreliable
-mc['lnZ_nss']                        # for a blackjax-nss fit
+mc['lnZ_nss'], mc['lnZ_smc']         # for a blackjax-nss or blackjax-smc fit
 ```
 
 Importance sampling uses a Student-t fit to the NUTS draws as its proposal. It
@@ -59,6 +78,9 @@ model and each sampler its own `out_folder`.
 
 - Parameter estimation: NUTS (`blackjax-nuts`). `numpyro-nuts` is the same
   algorithm, useful as a cross-check.
-- Model comparison: `blackjax-nss`, checked against `model_comparison()` of a
-  NUTS fit; BIC for a quick look.
-- Several modes that matter (e.g. eclipse-time aliases): nested sampling.
+- Model comparison: `blackjax-nss` (fast) or `blackjax-smc` (slower on a CPU,
+  more accurate where we could check; on a GPU much faster), checked against
+  `model_comparison()` of a NUTS fit; BIC for a quick look. Where two methods
+  disagree by more than about 1, find out why before comparing models.
+- Several modes that matter (e.g. eclipse-time aliases): nested sampling or
+  SMC.

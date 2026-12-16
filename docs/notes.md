@@ -809,3 +809,64 @@ The user asked to seed dynesty and to show the GP band without the offset.
   of transit, wider in transit where the GP trades off with the transit. RVs of
   example 4: 4.2 -> 0.71 m/s. `with_offset=False, gp_variance=False` is the old
   band. Test in `test_rv_two_planets_with_gp_plots`.
+
+### 3.11 `blackjax-smc`: adaptive tempered SMC (2026-12-16)
+
+The user asked for blackjax's tempered SMC as a fourth sampler (after agreeing
+that NUTS and NSS suffice for now).
+
+- `osiris/samplers/smc.py`: blackjax `adaptive_tempered` kernel, particles from
+  the z-prior (as NSS, so lnZ is comparable), inner moves tuned between
+  temperatures (mass matrix from the particles' weighted covariance, step size
+  towards `target_accept`), one extra move at beta = 1. Registered as
+  `'blackjax-smc'` (`SMC_OPTIONS`); results treat it like NSS
+  (`JaxResults.resampled`: one set of draws and lnZ); `model_comparison` gives
+  `lnZ_smc`; checkpoints like NSS (`max_steps` may change).
+- Test problem for every number below: the dynesty test's transit (200 points,
+  5 free parameters, `sigma_w` log-uniform 0.1-1e4 ppm against 354 ppm noise).
+  **Reference lnZ = 1317.155 +- 0.015**: importance sampling of a 4 x 5000 NUTS
+  run with 200000 proposals, two seeds (1317.152, 1317.158), Pareto k 0.01 and
+  0.09.
+
+  | method (seeds) | mean lnZ | vs reference | run-to-run sd | stated error |
+  | --- | --- | --- | --- | --- |
+  | NSS, nlive 400 (5) | 1316.49 | -0.67 | 0.49 | 0.22 |
+  | juliet dynesty, 400 live (5) | 1316.79 | -0.37 | 0.59 | 0.22 |
+  | SMC 1000, HMC 10 leapfrog (5) | 1315.48 | -1.68 | 0.82 | 0.10 |
+  | SMC 1000, HMC, target_ess 0.9 (4) | 1315.85 | -1.31 | 0.48 | |
+  | SMC 1000, HMC, 30 moves (4) | 1315.52 | -1.64 | 0.84 | |
+  | SMC 4000, HMC (4) | 1316.86 | -0.30 | 1.32 | |
+  | SMC 1000, HMC 30 leapfrog (4) | 1315.74 | -1.42 | 0.91 | |
+  | SMC 1000, NUTS (4) | 1316.17 | -0.99 | 0.45 | |
+  | SMC 1000, NUTS, target_ess 0.9 (4) | 1317.29 | +0.14 | 0.59 | |
+  | SMC 4 groups x 250, NUTS (5) | 1315.79 | -1.37 | 0.83 | 0.59 |
+  | SMC 4 groups x 250, NUTS, target_ess 0.9 (5) | 1316.09 | -1.07 | 0.50 | 0.32 |
+
+  Times per fit on this Mac (CPU): NSS ~20 s; SMC 1000 HMC 23 s, NUTS 95 s,
+  NUTS with target_ess 0.9 240 s.
+
+  - On a correlated Gaussian in a uniform box (known lnZ = 0) SMC is right:
+    -0.05 with sd 0.07, stated 0.10. The transit's difficulty is its shape.
+  - Both nested samplers are biased low here (the guide's warning about wide
+    jitter priors); the dynesty test passes because both err the same way.
+  - SMC's Z estimate is unbiased but right-skewed: noisy runs come out low in
+    log. Fewer particles per group (the groups) and fewer temperatures make it
+    worse; NUTS moves and target_ess 0.9 make it better. The usual error formula
+    from the weights was 8x too small (0.10 vs 0.82); the groups' spread is
+    closer (0.59 vs 0.83).
+
+- Error estimate: the particles form `ngroups` independent runs (vmapped, each
+  with its own temperatures and tuning); lnZ = log of the mean of their Z,
+  lnZerr = sd of their lnZ / sqrt(ngroups); the posterior draws come from all
+  groups, each weighted by its Z.
+- **Defaults, decided by the user:** 4 groups of 1000 particles (4000), with
+  NUTS moves and target_ess 0.9 (the setting that was unbiased for single runs
+  of 1000). Not yet verified over several seeds as a whole (about 16 min per
+  fit of this 200-point transit on the CPU); the user will ask for the exact
+  checks of the reference later: IS on the Gaussian with known lnZ, and a
+  direct grid integral of the transit's evidence.
+- Default sampler of `dataset.fit` and `fit_many` stays `blackjax-nuts`.
+- Tests `tests/test_smc.py`: Gaussian evidence and posterior (NUTS and HMC
+  moves), options, a fit through the front end (files, reload, summary,
+  `lnZ_smc`), (slow) against NSS on the transit with cheaper settings, (slow)
+  checkpoint resume with the same draws.

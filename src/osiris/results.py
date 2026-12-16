@@ -88,8 +88,15 @@ class JaxResults:
     # ------------------------------------------------------------------
     @property
     def nested(self):
-        """True for nested sampling (resampled draws, an evidence; no chains)."""
+        """True for nested sampling (blackjax-nss)."""
         return self.sampler == 'blackjax-nss'
+
+    @property
+    def resampled(self):
+        """True for the evidence samplers (blackjax-nss, blackjax-smc): one set of
+        resampled draws and ``lnZ``; no chains."""
+        from .samplers import EVIDENCE_SAMPLERS
+        return self.sampler in EVIDENCE_SAMPLERS
 
     @property
     def nchains(self):
@@ -141,15 +148,22 @@ class JaxResults:
         acceptance rate, the step sizes and the run times.
         """
         from astropy.table import Table
-        if self.nested:
+        if self.resampled:
             tab = Table(dict(name=self.names, mean=self.samples.mean(axis=(0, 1)),
                              sd=self.samples.std(axis=(0, 1))))
             st = self.start
             tab.meta.update(sampler=self.sampler, lnZ=self.lnZ, lnZerr=self.lnZerr,
-                            ndraws=self.ndraws, ess=st.get('ess'), ndead=st.get('ndead'),
-                            steps=st.get('steps'), dlogz=st.get('dlogz'), converged=st.get('converged'),
-                            nlive=self.settings.get('nlive'),
+                            ndraws=self.ndraws, ess=st.get('ess'), steps=st.get('steps'),
+                            converged=st.get('converged'),
                             **{f'time_{k}': v for k, v in self.timing.items()})
+            if self.nested:
+                tab.meta.update(ndead=st.get('ndead'), dlogz=st.get('dlogz'), nlive=self.settings.get('nlive'))
+            else:
+                acc = st.get('accept') or [float('nan')]
+                temps = np.atleast_1d(st.get('temperatures') or [0])
+                tab.meta.update(nparticles=self.settings.get('nparticles'), groups=st.get('groups'),
+                                temperatures=int(np.max(temps)), lnZ_groups=st.get('lnZ_groups'),
+                                unique=st.get('unique'), accept=float(np.mean(acc)), accept_last=float(acc[-1]))
             return tab
         from blackjax import diagnostics as bd
         s = jnp.asarray(self.samples)
@@ -175,6 +189,22 @@ class JaxResults:
         tab = self.diagnostics() if tab is None else tab
         m = tab.meta
         tt = sum(v for v in self.timing.values() if np.isfinite(v))
+        if self.resampled and not self.nested:
+            lines = [f'{self.sampler}: lnZ = {m["lnZ"]:.3f} +- {m["lnZerr"]:.3f} ({m["groups"]} groups: '
+                     + ', '.join(f'{v:.2f}' for v in m['lnZ_groups']) + f'); {m["nparticles"]} particles, '
+                     f'up to {m["temperatures"]} temperatures, {tt:.1f} s; acceptance {m["accept"]:.2f}; '
+                     f'{m["unique"]} distinct particles after the last resampling; ESS {m["ess"]:.0f}']
+            if not m['converged']:
+                lines.append('WARNING: stopped at max_steps before the posterior (beta = 1): the '
+                             'evidence and posterior are incomplete; raise max_steps.')
+            if not m['ess'] >= min(ESS_MIN, 0.5 * m['nparticles']):
+                lines.append(f'WARNING: effective sample size {m["ess"]:.0f}: the groups disagree (one '
+                             'dominates the posterior) or few particles survived; raise nparticles.')
+            if not 0.2 <= m['accept'] <= 0.95:
+                lines.append(f'WARNING: mean acceptance {m["accept"]:.2f}: the moves mix poorly; '
+                             'raise num_mcmc_steps or nparticles.')
+            self._report_keep(lines)
+            return '\n'.join(lines)
         if self.nested:
             lines = [f'{self.sampler}: lnZ = {m["lnZ"]:.3f} +- {m["lnZerr"]:.3f}; {m["nlive"]} live points, '
                      f'{m["ndead"]} dead points in {m["steps"]} steps, {tt:.1f} s; ESS {m["ess"]:.0f}']
@@ -212,10 +242,11 @@ class JaxResults:
             return
         n, ntot = self.nkept, self.keep.size
         lines[0] += f'; {n} of {ntot} draws kept ({100. * n / ntot:.0f}%, positive maps)'
-        if self.nested and 'positive' in self.start:
+        if self.resampled and 'positive' in self.start:
             lines[0] += ' (lnZ for the prior restricted to positive maps)'
         if n < ESS_MIN or n < 0.1 * ntot:
-            more = 'raise nlive' if self.nested else 'run longer chains (nsamples)'
+            more = ('raise nlive' if self.nested else 'raise nparticles' if self.resampled
+                    else 'run longer chains (nsamples)')
             lines.append(f'WARNING: only {n} of {ntot} draws have positive maps: {more} for a '
                          'well-sampled posterior.')
 

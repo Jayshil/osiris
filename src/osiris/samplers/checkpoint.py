@@ -5,6 +5,8 @@ A run with a folder writes ``checkpoint.pkl`` there every
 
 * ``blackjax-nss``: the live points, the evidence integrator, the dead
   points so far and the random key (any step);
+* ``blackjax-smc``: the particles, their weights and temperature, the step
+  size, the record of the steps so far and the random key (any step);
 * ``blackjax-nuts``, ``numpyro-nuts``: the starting points and whitening
   once found, the adapted state after the warmup, then the draws so far
   and the chain states after every chunk of draws (the warmup itself is
@@ -13,7 +15,7 @@ A run with a folder writes ``checkpoint.pkl`` there every
 The next run of the same fit with the same sampler options continues from
 it and gives the same draws as an uninterrupted run (on the same device).
 ``progress`` and ``checkpoint_every`` may change between the runs (and
-``max_steps`` of blackjax-nss); other changes raise an error. The file is
+``max_steps`` of blackjax-nss and blackjax-smc); other changes raise an error. The file is
 removed when the run finishes. It holds the sampler states as pickled
 pytrees, so it is tied to the jax, blackjax and numpyro versions.
 
@@ -80,7 +82,7 @@ class Checkpoint:
 
     # ------------------------------------------------------------------
     def _key(self):
-        free = _FREE_NSS if self.sampler == 'blackjax-nss' else _FREE
+        free = _FREE_NSS if self.sampler in ('blackjax-nss', 'blackjax-smc') else _FREE
         return {k: _canonical(v) for k, v in self.options.items() if k not in free}
 
     def exists(self):

@@ -82,9 +82,10 @@ Sample the posterior, or load the finished fit from ``out_folder``.
 Parameters
 ----------
 sampler : str
-    ``'blackjax-nuts'`` (default) or ``'numpyro-nuts'`` (NUTS), or
-    ``'blackjax-nss'`` (nested slice sampling, with the evidence ``lnZ``);
-    underscores work too.
+    ``'blackjax-nuts'`` (default) or ``'numpyro-nuts'`` (NUTS),
+    ``'blackjax-nss'`` (nested slice sampling, with the evidence ``lnZ``) or
+    ``'blackjax-smc'`` (adaptive tempered SMC, with ``lnZ``); underscores
+    work too.
 overwrite : bool
     ``False``: an identical earlier fit in ``out_folder`` (same data,
     regressors, priors and model settings) is loaded instead of run again;
@@ -104,6 +105,12 @@ overwrite : bool
     ``blackjax-nss``: ``nlive`` (500; juliet's ``n_live_points`` works),
     ``num_delete``, ``num_inner_steps``, ``dlogz`` (0.01), ``max_steps``,
     ``nsamples``, ``seed``, ``progress``, ``checkpoint_every``.
+    ``blackjax-smc``: ``nparticles`` (4000), ``ngroups`` (4 independent
+    runs: their spread gives ``lnZerr``), ``target_ess`` (0.9),
+    ``inner_kernel`` (``'nuts'``, ``'hmc'``), ``num_mcmc_steps`` (10),
+    ``max_tree_depth`` (6, NUTS), ``num_integration_steps`` (10, HMC),
+    ``target_accept`` (0.65), ``max_steps`` (1000), ``nsamples``, ``seed``,
+    ``progress``, ``checkpoint_every``.
     juliet's sampler options (``nthreads``, ``dynesty_*``, ...) raise a
     ``TypeError``.
 
@@ -156,7 +163,7 @@ Attributes
 ----------
 posteriors : dict
     juliet's dict: ``{'posterior_samples': {name: array, 'loglike': array}}``
-    and, for nested sampling, ``lnZ``, ``lnZerr``.
+    and, for nested sampling and SMC, ``lnZ``, ``lnZerr``.
 lc, rv : LCModel, RVModel or None
     ``lc.evaluate(instrument, ...)``, ``rv.evaluate(instrument, ...)``
     (juliet's arguments; :mod:`osiris.evaluate`).
@@ -337,7 +344,8 @@ BIC, AIC and (``evidence=True``) ``lnZ`` by importance sampling.
 refined with L-BFGS; ``lnZ`` from :func:`osiris.evidence.importance_lnz`
 (``is_kwargs``: ``nsamples``, ``df``, ``scale``, ``defensive``, ``seed``) with
 its diagnostics (``is_pareto_k`` above 0.7: unreliable). Compare it with the
-nested-sampling ``lnZ`` of a ``blackjax-nss`` fit where you can. Saved to
+``lnZ`` of a ``blackjax-nss`` or ``blackjax-smc`` fit where you can (also in the
+output of such a fit, as ``lnZ_nss`` or ``lnZ_smc``). Saved to
 ``<out_folder>/model_comparison.json``.
 
 With ``positive='reject'`` maps, ``ln L_max`` is the best positive map and
@@ -1227,8 +1235,9 @@ Parameters
 ----------
 model : JaxModel
 sampler : str
-    ``'blackjax-nuts'``, ``'numpyro-nuts'`` (NUTS) or ``'blackjax-nss'``
-    (nested slice sampling: posterior and evidence ``lnZ``).
+    ``'blackjax-nuts'``, ``'numpyro-nuts'`` (NUTS), ``'blackjax-nss'``
+    (nested slice sampling: posterior and evidence ``lnZ``) or ``'blackjax-smc'``
+    (adaptive tempered sequential Monte Carlo: posterior and ``lnZ``).
 **options
     ``nchains`` (4), ``nwarmup`` (1000), ``nsamples`` (1000 per chain),
     ``seed`` (0), ``target_accept`` (0.9), ``max_tree_depth`` (10),
@@ -1240,7 +1249,15 @@ sampler : str
     replaced per step), ``num_inner_steps`` (5 x dimension slice steps
     per new point), ``dlogz`` (0.01), ``max_steps``, ``nsamples``
     (posterior draws; default the effective sample size), ``seed``,
-    ``progress``. All: ``checkpoint_every`` (600 s; None: no checkpoints).
+    ``progress``. ``blackjax-smc``: ``nparticles`` (4000, split into
+    ``ngroups`` (4) independent runs of 1000, whose spread gives ``lnZerr``),
+    ``target_ess`` (0.9: each temperature keeps 90% of the effective sample
+    size), ``inner_kernel`` (``'nuts'`` or ``'hmc'``), ``num_mcmc_steps`` (10
+    moves per temperature), ``max_tree_depth`` (6, NUTS),
+    ``num_integration_steps`` (10, HMC), ``target_accept`` (0.65, tunes the
+    step size), ``max_steps`` (1000), ``nsamples`` (posterior draws; default
+    ``nparticles``), ``seed``, ``progress``. All: ``checkpoint_every`` (600 s;
+    None: no checkpoints).
 checkpoint : str or None
     Folder of the checkpoint (:mod:`.checkpoint`): an unfinished run
     saved there with the same options is continued, and this run saves

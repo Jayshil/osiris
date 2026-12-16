@@ -1,5 +1,5 @@
 """Samplers of osiris fits: NUTS from blackjax or numpyro, nested slice sampling
-from blackjax.
+and adaptive tempered SMC from blackjax.
 
 Every sampler works on the unconstrained parameters ``z`` of a
 :class:`~osiris.distributions.PriorSet` (``JaxModel.log_density``), so the
@@ -16,10 +16,10 @@ instead (whitened with the Hessian at the best of them).
 Checkpoints (:mod:`.checkpoint`): with a folder, a run saves its state there
 every ``checkpoint_every`` seconds (and on Ctrl-C) and the next run with the
 same options continues from it. NUTS draws are then taken in
-:data:`NUTS_CHUNKS` chunks (same draws as one piec
+:data:`NUTS_CHUNKS` chunks (same draws as one piece).
 
 Modules: :mod:`.start` (L-BFGS maximum and Laplace whitening), :mod:`.nuts`,
-:mod:`.nss`, :mod:`.checkpoint`.
+:mod:`.nss`, :mod:`.smc`, :mod:`.checkpoint`.
 
 Ported from jstark ``jstark/fitting/jaxfit/samplers.py`` (commit 4b13bd2),
 split into modules without changes.
@@ -34,12 +34,15 @@ import jax.numpy as jnp
 from .start import find_start, laplace_covariance, _initial_positions  # noqa: F401
 from .nuts import NUTS_CHUNKS, _blackjax_nuts, _numpyro_nuts  # noqa: F401
 from .nss import _blackjax_nss
+from .smc import _blackjax_smc
 
-__all__ = ['SAMPLERS', 'OPTIONS', 'NSS_OPTIONS', 'options_of', 'sampler_name', 'check_run',
+__all__ = ['SAMPLERS', 'OPTIONS', 'NSS_OPTIONS', 'SMC_OPTIONS', 'EVIDENCE_SAMPLERS', 'options_of', 'sampler_name', 'check_run',
            'find_start', 'laplace_covariance', 'run_sampler', 'NUTS_CHUNKS']
 
 # Samplers of osiris
-SAMPLERS = ('blackjax-nuts', 'numpyro-nuts', 'blackjax-nss')
+SAMPLERS = ('blackjax-nuts', 'numpyro-nuts', 'blackjax-nss', 'blackjax-smc')
+# samplers with an evidence and one set of resampled posterior draws (no chains)
+EVIDENCE_SAMPLERS = ('blackjax-nss', 'blackjax-smc')
 # options of the samplers and their defaults
 # (target_accept 0.9 and a dense mass matrix: transit models curve sharply at the contact
 # points, and b, a/R*, Rp/R* and the limb darkening are correlated; on a 600-point transit with a
@@ -51,6 +54,11 @@ OPTIONS = dict(nchains=4, nwarmup=1000, nsamples=1000, seed=0, target_accept=0.9
 
 # options of the nested slice sampler (blackjax-nss); None: chosen from nlive and the dimension
 NSS_OPTIONS = dict(nlive=500, num_delete=None, num_inner_steps=None, dlogz=0.01, max_steps=200000,
+                   nsamples=None, seed=0, progress=True, checkpoint_every=600.)
+
+# options of adaptive tempered SMC (blackjax-smc); nsamples None: nparticles draws
+SMC_OPTIONS = dict(nparticles=4000, ngroups=4, target_ess=0.9, inner_kernel='nuts', num_mcmc_steps=10,
+                   max_tree_depth=6, num_integration_steps=10, target_accept=0.65, max_steps=1000,
                    nsamples=None, seed=0, progress=True, checkpoint_every=600.)
 
 
@@ -66,7 +74,7 @@ def sampler_name(name):
 
 def options_of(name):
     """Options and defaults of a JAX sampler."""
-    return NSS_OPTIONS if name == 'blackjax-nss' else OPTIONS
+    return {'blackjax-nss': NSS_OPTIONS, 'blackjax-smc': SMC_OPTIONS}.get(name, OPTIONS)
 
 
 def _check_options(options, name='blackjax-nuts'):
@@ -80,6 +88,21 @@ def _check_options(options, name='blackjax-nuts'):
         out['checkpoint_every'] = float(out['checkpoint_every'])
         if not out['checkpoint_every'] > 0:
             raise ValueError('checkpoint_every must be positive (seconds), or None for no checkpoints.')
+    if name == 'blackjax-smc':
+        for k in ('nparticles', 'ngroups', 'num_mcmc_steps', 'max_tree_depth', 'num_integration_steps',
+                  'max_steps', 'nsamples'):
+            if out[k] is not None:
+                out[k] = int(out[k])
+                if out[k] < 1:
+                    raise ValueError(f'{k} must be positive.')
+        if out['inner_kernel'] not in ('hmc', 'nuts'):
+            raise ValueError("inner_kernel must be 'hmc' or 'nuts'.")
+        if out['nparticles'] // out['ngroups'] < 10:
+            raise ValueError('nparticles / ngroups must be at least 10 (particles per group).')
+        for k in ('target_ess', 'target_accept'):
+            if not 0 < float(out[k]) < 1:
+                raise ValueError(f'{k} must be between 0 and 1.')
+        return out
     if name == 'blackjax-nss':
         for k in ('nlive', 'num_delete', 'num_inner_steps', 'max_steps', 'nsamples'):
             if out[k] is not None:
@@ -117,8 +140,9 @@ def run_sampler(model, sampler, checkpoint=None, **options):
     ----------
     model : JaxModel
     sampler : str
-        ``'blackjax-nuts'``, ``'numpyro-nuts'`` (NUTS) or ``'blackjax-nss'``
-        (nested slice sampling: posterior and evidence ``lnZ``).
+        ``'blackjax-nuts'``, ``'numpyro-nuts'`` (NUTS), ``'blackjax-nss'``
+        (nested slice sampling: posterior and evidence ``lnZ``) or ``'blackjax-smc'``
+        (adaptive tempered sequential Monte Carlo: posterior and ``lnZ``).
     **options
         ``nchains`` (4), ``nwarmup`` (1000), ``nsamples`` (1000 per chain),
         ``seed`` (0), ``target_accept`` (0.9), ``max_tree_depth`` (10),
@@ -130,7 +154,15 @@ def run_sampler(model, sampler, checkpoint=None, **options):
         replaced per step), ``num_inner_steps`` (5 x dimension slice steps
         per new point), ``dlogz`` (0.01), ``max_steps``, ``nsamples``
         (posterior draws; default the effective sample size), ``seed``,
-        ``progress``. All: ``checkpoint_every`` (600 s; None: no checkpoints).
+        ``progress``. ``blackjax-smc``: ``nparticles`` (4000, split into
+        ``ngroups`` (4) independent runs of 1000, whose spread gives ``lnZerr``),
+        ``target_ess`` (0.9: each temperature keeps 90% of the effective sample
+        size), ``inner_kernel`` (``'nuts'`` or ``'hmc'``), ``num_mcmc_steps`` (10
+        moves per temperature), ``max_tree_depth`` (6, NUTS),
+        ``num_integration_steps`` (10, HMC), ``target_accept`` (0.65, tunes the
+        step size), ``max_steps`` (1000), ``nsamples`` (posterior draws; default
+        ``nparticles``), ``seed``, ``progress``. All: ``checkpoint_every`` (600 s;
+        None: no checkpoints).
     checkpoint : str or None
         Folder of the checkpoint (:mod:`.checkpoint`): an unfinished run
         saved there with the same options is continued, and this run saves
@@ -166,6 +198,8 @@ def run_sampler(model, sampler, checkpoint=None, **options):
                         f'jnp.exp, jnp.sin, ...) for the JAX samplers ({exc}).') from exc
     if name == 'blackjax-nss':
         return _blackjax_nss(model, opts, ck, saved)
+    if name == 'blackjax-smc':
+        return _blackjax_smc(model, opts, ck, saved)
     rng = np.random.default_rng(opts['seed'])
     if saved is not None:
         z0, cov, centre, start, tstart = (saved['start'][k] for k in ('z0', 'cov', 'centre', 'info', 'time'))

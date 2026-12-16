@@ -34,7 +34,8 @@ kernels, exact, with hyperparameters shareable across instruments), and
 functions and likelihood terms of your own.
 
 **Samplers:** NUTS (blackjax, numpyro) in coordinates whitened at the
-posterior maximum, and nested slice sampling (blackjax) for the evidence;
+posterior maximum; nested slice sampling and adaptive tempered SMC (blackjax)
+for the evidence;
 importance-sampling evidence and BIC from any fit; checkpoints and resume;
 CPUs and GPUs; many fits of one model at once with `osiris.fit_many` (one
 compilation, vmapped on a GPU; e.g. the bins of a spectrum) and a speed

@@ -19,8 +19,9 @@ Main pieces:
 * :class:`PriorSet`: juliet's prior distributions with transforms to an
   unconstrained space for gradient-based samplers.
 * :class:`JaxModel`: light-curve and RV models and their log-likelihood.
-* :func:`run_sampler`: ``'blackjax-nuts'``, ``'numpyro-nuts'`` and
-  ``'blackjax-nss'`` (nested slice sampling, with the evidence);
+* :func:`run_sampler`: ``'blackjax-nuts'``, ``'numpyro-nuts'``,
+  ``'blackjax-nss'`` (nested slice sampling, with the evidence) and
+  ``'blackjax-smc'`` (adaptive tempered SMC, with the evidence);
   :class:`JaxResults` holds the draws.
 * :class:`EclipseMap`, :class:`EigenMap`: eclipse mapping.
 """
@@ -38,7 +39,7 @@ except PackageNotFoundError:          # running from a source checkout
 from .distributions import PriorSet  # noqa: E402
 from .models import JaxModel  # noqa: E402
 from .results import JaxResults  # noqa: E402
-from .samplers import run_sampler, OPTIONS, NSS_OPTIONS, SAMPLERS  # noqa: E402
+from .samplers import run_sampler, OPTIONS, NSS_OPTIONS, SMC_OPTIONS, SAMPLERS  # noqa: E402
 from .evaluate import JaxEvaluator  # noqa: E402
 from .maps import EclipseMap, EigenMap, lognormal_prior, scale_map_priors  # noqa: E402
 from .priors import MissingPriorError  # noqa: E402
@@ -47,5 +48,5 @@ from .fit import fit  # noqa: E402
 from .many import fit_many  # noqa: E402
 
 __all__ = ['load', 'fit', 'fit_many', 'MissingPriorError', 'PriorSet', 'JaxModel', 'JaxResults', 'JaxEvaluator', 'run_sampler', 'OPTIONS',
-           'NSS_OPTIONS', 'SAMPLERS', 'EclipseMap', 'EigenMap', 'lognormal_prior',
+           'NSS_OPTIONS', 'SMC_OPTIONS', 'SAMPLERS', 'EclipseMap', 'EigenMap', 'lognormal_prior',
            'scale_map_priors', '__version__']

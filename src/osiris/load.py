@@ -553,9 +553,10 @@ class load:
         Parameters
         ----------
         sampler : str
-            ``'blackjax-nuts'`` (default) or ``'numpyro-nuts'`` (NUTS), or
-            ``'blackjax-nss'`` (nested slice sampling, with the evidence ``lnZ``);
-            underscores work too.
+            ``'blackjax-nuts'`` (default) or ``'numpyro-nuts'`` (NUTS),
+            ``'blackjax-nss'`` (nested slice sampling, with the evidence ``lnZ``) or
+            ``'blackjax-smc'`` (adaptive tempered SMC, with ``lnZ``); underscores
+            work too.
         overwrite : bool
             ``False``: an identical earlier fit in ``out_folder`` (same data,
             regressors, priors and model settings) is loaded instead of run again;
@@ -575,6 +576,12 @@ class load:
             ``blackjax-nss``: ``nlive`` (500; juliet's ``n_live_points`` works),
             ``num_delete``, ``num_inner_steps``, ``dlogz`` (0.01), ``max_steps``,
             ``nsamples``, ``seed``, ``progress``, ``checkpoint_every``.
+            ``blackjax-smc``: ``nparticles`` (4000), ``ngroups`` (4 independent
+            runs: their spread gives ``lnZerr``), ``target_ess`` (0.9),
+            ``inner_kernel`` (``'nuts'``, ``'hmc'``), ``num_mcmc_steps`` (10),
+            ``max_tree_depth`` (6, NUTS), ``num_integration_steps`` (10, HMC),
+            ``target_accept`` (0.65), ``max_steps`` (1000), ``nsamples``, ``seed``,
+            ``progress``, ``checkpoint_every``.
             juliet's sampler options (``nthreads``, ``dynesty_*``, ...) raise a
             ``TypeError``.
 

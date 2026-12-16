@@ -78,7 +78,7 @@ class fit(MapFit):
     ----------
     posteriors : dict
         juliet's dict: ``{'posterior_samples': {name: array, 'loglike': array}}``
-        and, for nested sampling, ``lnZ``, ``lnZerr``.
+        and, for nested sampling and SMC, ``lnZ``, ``lnZerr``.
     lc, rv : LCModel, RVModel or None
         ``lc.evaluate(instrument, ...)``, ``rv.evaluate(instrument, ...)``
         (juliet's arguments; :mod:`osiris.evaluate`).
@@ -640,7 +640,8 @@ class fit(MapFit):
         refined with L-BFGS; ``lnZ`` from :func:`osiris.evidence.importance_lnz`
         (``is_kwargs``: ``nsamples``, ``df``, ``scale``, ``defensive``, ``seed``) with
         its diagnostics (``is_pareto_k`` above 0.7: unreliable). Compare it with the
-        nested-sampling ``lnZ`` of a ``blackjax-nss`` fit where you can. Saved to
+        ``lnZ`` of a ``blackjax-nss`` or ``blackjax-smc`` fit where you can (also in the
+        output of such a fit, as ``lnZ_nss`` or ``lnZ_smc``). Saved to
         ``<out_folder>/model_comparison.json``.
 
         With ``positive='reject'`` maps, ``ln L_max`` is the best positive map and
@@ -670,7 +671,8 @@ class fit(MapFit):
         if self.results.keep is not None:
             out['positive_kept'] = self.results.nkept / self.results.keep.size
         if self.results.lnZ is not None:
-            out['lnZ_nss'], out['lnZerr_nss'] = float(self.results.lnZ), float(self.results.lnZerr)
+            tag = self.sampler.split('-')[-1]           # lnZ_nss, lnZ_smc
+            out[f'lnZ_{tag}'], out[f'lnZerr_{tag}'] = float(self.results.lnZ), float(self.results.lnZerr)
         if save and self.out_folder is not None:
             with open(os.path.join(self.out_folder, 'model_comparison.json'), 'w') as f:
                 json.dump(out, f, indent=1, default=_jsonable)
