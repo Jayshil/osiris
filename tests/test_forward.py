@@ -360,3 +360,88 @@ def test_injection_recovery():
     post = res.posteriors['posterior_samples']
     for k in ('p_p1', 'b_p1', 'a_p1', 't0_p1', 'theta0_TS', 'mflux_TS'):
         assert abs(np.median(post[k]) - truth[k]) < 4. * np.std(post[k]), k
+
+
+# ----------------------------------------------------------------------
+# results.lc / results.rv evaluate at new times: the same model (JaxModel.inputs)
+# ----------------------------------------------------------------------
+def _results(ds):
+    """``results.lc``, ``results.rv`` of a dataset without a fit (for ``parameter_values``)."""
+    from types import SimpleNamespace
+    from osiris.evaluate import LCModel, RVModel
+    fit = SimpleNamespace(model=ds.model(), dataset=ds, evaluator=SimpleNamespace(seed=0))
+    return fit.model, (LCModel(fit) if fit.model.names else None), (RVModel(fit) if fit.model.rv_names else None)
+
+
+def test_evaluate_at_new_times_is_the_fit_model():
+    kw = _lc_kwargs()
+    fwd = _quiet(osiris.load, **kw)
+    truth = fwd.generate_forward_model(return_components=True)
+    pri = dict(kw['priors'], p_p1=('uniform', [0.05, 0.2]))           # one free parameter
+    ds = _quiet(osiris.load, **dict(kw, priors=pri, y_lc={n: v['model'] for n, v in truth.items()},
+                                    yerr_lc={n: np.full(np.size(v), 1e-4) for n, v in kw['t_lc'].items()}))
+    m, lc, _ = _results(ds)
+    idx = np.arange(7, 400, 5)
+    tA, XA = kw['t_lc']['A'][idx], kw['linear_regressors_lc']['A'][idx]
+    pv = {'p_p1': 0.11}
+    mod, comps = lc.evaluate('A', parameter_values=pv, t=tA, LMregressors=XA, return_components=True)
+    np.testing.assert_allclose(mod, truth['A']['model'][idx], atol=1e-15)
+    for k in ('transit', 'p1', 'p2', 'lm', 'ramp', 'function'):
+        np.testing.assert_allclose(comps[k], truth['A'][k][idx], atol=1e-15, err_msg=k)
+    # = components on JaxModel.inputs, directly
+    d = m.inputs('A', tA, X=(XA - ds.lm_stats['A'][:, 0]) / ds.lm_stats['A'][:, 1], N=tA)
+    np.testing.assert_allclose(mod, np.asarray(m.components(m.params(jnp.array([0.11])), 'A', d)['model']),
+                               atol=1e-15)
+    # planet only (dilution and offset, no systematics): no regressors needed
+    tr = lc.evaluate('A', parameter_values=pv, t=tA, evaluate_transit=True)
+    np.testing.assert_allclose(tr, truth['A']['transit'][idx] / (1. + 2e-4), atol=1e-15)
+    # supersampled instrument
+    tB = kw['t_lc']['B'][::3]
+    np.testing.assert_allclose(lc.evaluate('B', parameter_values=pv, t=tB), truth['B']['model'][::3], atol=1e-15)
+
+
+def test_evaluate_new_times_of_the_same_length():
+    """A second evaluate at other times of the same number of points gives the model there
+    (the compiled function once kept the first times)."""
+    kw = _rv_kwargs()
+    fwd = _quiet(osiris.load, **kw)
+    truth = fwd.generate_forward_model()
+    pri = dict(kw['priors'], K_p1=('uniform', [0., 50.]))
+    ds = _quiet(osiris.load, **dict(kw, priors=pri, y_rv=truth,
+                                    yerr_rv={n: np.ones(np.size(v)) for n, v in kw['t_rv'].items()}))
+    _, _, rv = _results(ds)
+    act = kw['non_linear_functions']['H']['regressor']
+    first = rv.evaluate('H', parameter_values={'K_p1': 12.}, t=kw['t_rv']['H'][:20], NLregressors=act[:20])
+    second = rv.evaluate('H', parameter_values={'K_p1': 12.}, t=kw['t_rv']['H'][20:], NLregressors=act[20:])
+    np.testing.assert_allclose(first, truth['H'][:20], atol=1e-12)
+    np.testing.assert_allclose(second, truth['H'][20:], atol=1e-12)
+    np.testing.assert_allclose(rv.evaluate('H', parameter_values={'K_p1': 12.}), truth['H'], atol=1e-12)
+    kl = _lc_kwargs()
+    tl = _quiet(osiris.load, **kl).generate_forward_model()
+    dl = _quiet(osiris.load, **dict(kl, priors=dict(kl['priors'], p_p1=('uniform', [0.05, 0.2])), y_lc=tl,
+                                    yerr_lc={n: np.full(np.size(v), 1e-4) for n, v in kl['t_lc'].items()}))
+    _, lc, _ = _results(dl)
+    tb = kl['t_lc']['B']
+    a = lc.evaluate('B', parameter_values={'p_p1': 0.11}, t=tb[:100])
+    b = lc.evaluate('B', parameter_values={'p_p1': 0.11}, t=tb[100:])
+    np.testing.assert_allclose(a, tl['B'][:100], atol=1e-15)
+    np.testing.assert_allclose(b, tl['B'][100:], atol=1e-15)
+
+
+def test_evaluate_map_outside_the_fit_windows():
+    """``parameter_values`` whose eclipse leaves the fit's windows: computed without windows."""
+    t = np.linspace(T0 + 0.33, T0 + 0.48, 300)
+    pri = {'P_p1': 0.813474, 't0_p1': ('normal', [T0, 0.0005]), 'a_p1': 4.86, 'b_p1': 0.67, 'p_p1': 0.158,
+           'ecc_p1': 0., 'omega_p1': 90., 'pix_p1': 2e-3, 'mdilution_LRS': 1., 'mflux_LRS': 0., 'sigma_w_LRS': 0.}
+    em = EclipseMap(lmax=1, npix=4)
+    ds = _quiet(osiris.load, priors=pri, t_lc={'LRS': t}, y_lc={'LRS': np.ones_like(t)},
+                yerr_lc={'LRS': np.full(t.size, 1e-4)}, planet_map=em)
+    m, lc, _ = _results(ds)
+    tn = np.linspace(T0 + 0.25, T0 + 0.56, 400)
+    for t0 in (T0, T0 + 0.04):                           # inside the windows, and far outside
+        got = lc.evaluate('LRS', parameter_values={'t0_p1': t0}, t=tn)
+        pv = m.params(jnp.array([t0]))
+        exact = np.asarray(m.dilute(pv, 'LRS', m.planet_model(pv, 'LRS', jnp.asarray(tn))))     # no windows
+        np.testing.assert_allclose(got, exact, atol=1e-12)
+    windowed = np.asarray(m.components(pv, 'LRS', m.inputs('LRS', tn))['model'])
+    assert np.max(np.abs(windowed - exact)) > 1e-4                   # the windows alone would be wrong there

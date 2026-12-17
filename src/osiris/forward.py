@@ -131,49 +131,13 @@ def _per_instrument(ds, value, what):
 def _new_inputs(ds, model, inst, t, X, G, N, err):
     """Arrays of ``inst`` at new times (sorted by a 1D GP regressor, as ``load`` sorts the
     data) and the order: ``out[order] = model``."""
-    rv = inst in ds.rvs
-    cfg = model.instrument_config(inst)
+    from .evaluate import regressors_at
     t = np.asarray(t, float).ravel()
     n = t.size
     if n < 1:
         raise ValueError(f'times[{inst!r}]: no times.')
-    cols = dict(t=t)
-    if cfg['theta']:
-        if X is None:
-            raise ValueError(f'{inst} has a linear model: give linear_regressors={{{inst!r}: ...}} at its '
-                             'new times.')
-        X = np.asarray(X, float)
-        X = X[:, None] if X.ndim == 1 else X
-        if X.shape != (n, len(cfg['theta'])):
-            raise ValueError(f'linear_regressors[{inst!r}]: shape {X.shape}, expected {(n, len(cfg["theta"]))}.')
-        st = ds.lm_stats.get(inst)
-        cols['X'] = X if st is None else (X - st[:, 0]) / st[:, 1]
-    elif X is not None:
-        raise ValueError(f'{inst} has no linear model: linear_regressors are not used.')
-    if cfg['gp'] is not None:
-        if G is None:
-            raise ValueError(f'{inst} has a GP: give GP_regressors={{{inst!r}: ...}} at its new times.')
-        G = np.asarray(G, float)
-        Gd = np.asarray((ds.rvs if rv else ds.data)[inst]['G'])
-        G = G[:, 0] if G.ndim == 2 and Gd.ndim == 1 and G.shape[1] == 1 else G
-        if G.shape[0] != n or G.ndim != Gd.ndim:
-            raise ValueError(f'GP_regressors[{inst!r}]: shape {G.shape} for {n} times (the GP regressor '
-                             f'given to load has shape {Gd.shape}).')
-        cols['G'] = G
-    elif G is not None:
-        raise ValueError(f'{inst} has no GP: GP_regressors are not used.')
-    if cfg['non_linear'] is not None:
-        if N is None:
-            if ds.non_linear[inst]['regressor'] is not None:
-                raise ValueError(f'{inst} has a non-linear function of a regressor other than the time: '
-                                 f'give non_linear_regressors={{{inst!r}: ...}} at its new times.')
-        else:
-            N = np.asarray(N, float)
-            if N.shape[0] != n:
-                raise ValueError(f'non_linear_regressors[{inst!r}]: {N.shape[0]} rows for {n} times.')
-            cols['N'] = N
-    elif N is not None:
-        raise ValueError(f'{inst} has no non-linear function: non_linear_regressors are not used.')
+    cols = dict(t=t, **regressors_at(ds, model, inst, n, X, G, N,
+                                     names=('linear_regressors', 'GP_regressors', 'non_linear_regressors')))
     if err is not None:
         err = np.asarray(err, float).ravel()
         if err.size != n:

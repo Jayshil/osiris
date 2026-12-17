@@ -1249,9 +1249,8 @@ only, anything else raises; (4) the times go to `load`.
 - `JaxModel.inputs(inst, t, X, G, N, err)`: the arrays of a dataset or RV instrument at any
   times, built by `_dataset_arrays` (supersampled times, ramp counted from the dataset's
   first time) plus the map windows. The forward model is `components` / `rv_components` on
-  these arrays, i.e. the likelihood's own code path. `LCModel._at_times` and
-  `RVModel.evaluate(t=...)` still assemble the model themselves (not changed here; they
-  could use `inputs` too).
+  these arrays, i.e. the likelihood's own code path. (`evaluate` at new times now uses it
+  too: below.)
 - `osiris/forward.py`: `generate` (jitted per instrument and option set, model cached per
   options; `ta` defaults to the middle of the RV times given to `load`, as `fit` does).
   GP draw: tinygp `GaussianProcess(kernel, X, diag=1e-10 k(0)).sample(key)` (the jitter makes
@@ -1276,3 +1275,29 @@ only, anything else raises; (4) the times go to `load`.
   sigma_w^2) to 2%; every error. Slow: simulate with noise, fit with NUTS, the truth within 4
   sigma.
 - Docs: `docs/user_guide/forward_models.md`, the API page, README, the priors page (numbers).
+
+**`evaluate` at new times through `JaxModel.inputs`** (asked next, after comparing the two
+ways). `LCModel._at_times` and `RVModel.evaluate` assembled the model by hand (planets,
+dilution, linear model, ramp, function: a copy of the order in `components`); now they
+call `components` / `rv_components` on the arrays of `JaxModel.inputs`, so a change to the
+model reaches `evaluate(t=...)` too. The GP is unchanged (conditioned on the data's
+residuals, predicted at the new inputs; these need not be sorted, so `inputs` may leave
+`G` out). The regressor checks at new times are one function,
+`evaluate.regressors_at`, shared with the forward model; `results.lc` keeps ignoring
+regressors an instrument does not use (`strict=False`), `results.rv` and the forward model
+refuse them, as before.
+
+- **Bug found and fixed:** the compiled function of `evaluate(t=...)` closed over the new
+  times, and its cache key held only their number, so a second call with other times of
+  the same length returned the model at the first times (light curves and RVs; e.g.
+  `evaluate(t=t1)` then `evaluate(t=t2)`; plots were not affected: each instrument's
+  grid is evaluated once). The arrays are now an argument of the compiled function
+  (`_run_dict(..., extra=)`). Test `test_evaluate_new_times_of_the_same_length`.
+- Eclipse maps at new times now use the fit's eclipse windows (the old path computed the
+  occultation at every time). Identical for draws a fit accepts; for `parameter_values`
+  whose eclipse leaves the windows (`valid` False), those draws are recomputed without
+  windows (`test_evaluate_map_outside_the_fit_windows`: exact; the windows alone would be
+  off by > 1e-4).
+- `test_evaluate_at_new_times_is_the_fit_model`: `evaluate(t=...)` (model, every component,
+  `evaluate_transit`, supersampling) equals the forward model and `components` on `inputs`
+  to 1e-15.

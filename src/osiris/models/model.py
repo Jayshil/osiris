@@ -709,7 +709,7 @@ class JaxModel:
     def _dataset_arrays(self, inst, d):
         out = {k: jnp.asarray(d[k], float) for k in ('t', 'y', 'e')}
         cfg = self.config[inst]
-        if cfg['gp'] is not None:
+        if cfg['gp'] is not None and d.get('G') is not None:
             G = np.asarray(d['G'], float)
             _gp.check_sorted(cfg['gp'], G, inst)
             out['G'] = jnp.asarray(G)
@@ -731,7 +731,8 @@ class JaxModel:
         form :attr:`data` (:attr:`rv_data`) holds them for the data, so that
         :meth:`components` (:meth:`rv_components`) give the model there: linear
         regressors ``X`` (``(n,)`` or ``(n, k)``, as the model uses them, i.e. already
-        standardised), GP inputs ``G`` (sorted for the celerite kernels), the regressor
+        standardised), GP inputs ``G`` (sorted for the celerite kernels; may be left out:
+        the deterministic model does not use them), the regressor
         ``N`` of a non-linear function (default ``t``) and errors ``err`` (default 0).
         Fluxes and RVs are placeholders (1 and 0). The ramp counts from the first time
         of the dataset, as at the data; supersampling and eclipse-map windows as at the
@@ -745,7 +746,7 @@ class JaxModel:
             d = dict(t=jnp.asarray(t), rv=jnp.zeros(t.size), err=jnp.asarray(e), X=jnp.asarray(X))
             if cfg['non_linear'] is not None:
                 d['N'] = jnp.asarray(np.asarray(t if N is None else N, float))
-            if cfg['gp'] is not None:
+            if cfg['gp'] is not None and G is not None:
                 G = np.asarray(G, float)
                 _gp.check_sorted(cfg['gp'], G, inst)
                 d['G'] = jnp.asarray(G)
@@ -753,7 +754,7 @@ class JaxModel:
         cfg = self.config[inst]
         t_first = float(np.min(np.asarray(self.data[inst]['t'] - self.data[inst]['ramp_x'])))
         d = dict(t=t, y=np.ones_like(t), e=e, X=X, ramp_x=t - t_first)
-        if cfg['gp'] is not None:
+        if cfg['gp'] is not None and G is not None:
             d['G'] = G
         if cfg['non_linear'] is not None:
             d['N'] = t if N is None else N

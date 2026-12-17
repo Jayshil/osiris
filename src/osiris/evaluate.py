@@ -14,7 +14,7 @@ import jax.numpy as jnp
 
 from .models import gp as _gp, planet as _planet, orbit as _orbit
 
-__all__ = ['JaxEvaluator', 'LCModel', 'RVModel']
+__all__ = ['JaxEvaluator', 'LCModel', 'RVModel', 'regressors_at']
 
 _ELEMENTS = 2e6        # model elements per vmapped chunk (bounds the memory)
 
@@ -320,6 +320,57 @@ class JaxEvaluator:
         return {k: np.nanmedian(c[k], axis=0) for k in ('model', 'deterministic', 'gp', 'linear', 'function')}
 
 
+def regressors_at(dataset, model, inst, n, X=None, G=None, N=None, gp=True, strict=True,
+                  names=('LMregressors', 'GPregressors', 'NLregressors')):
+    """Regressors of the instrument ``inst`` at ``n`` new times, checked:
+    ``{'X', 'G', 'N'}`` (those it needs). Linear regressors are standardised as at
+    ``load`` (``standardise_lm``); ``N`` (a non-linear function's regressor) may be left
+    out when the function's regressor is the time. ``gp=False``: GP inputs not needed
+    (planet-only models). ``strict``: regressors the instrument does not use raise.
+    ``names``: the argument names in the messages. Used by ``evaluate(t=...)`` and by
+    :func:`osiris.forward.generate`."""
+    cfg = model.instrument_config(inst)
+    lx, lg, ln = names
+    out = {}
+    ntheta = len(cfg['theta'])
+    if ntheta:
+        if X is None:
+            raise ValueError(f'{inst} has a linear model: give {lx} at the times t.')
+        X = np.asarray(X, float)
+        X = X[:, None] if X.ndim == 1 else X
+        if X.shape != (n, ntheta):
+            raise ValueError(f'{lx}: shape {X.shape}, expected {(n, ntheta)}.')
+        st = dataset.lm_stats.get(inst)
+        out['X'] = X if st is None else (X - st[:, 0]) / st[:, 1]
+    elif X is not None and strict:
+        raise ValueError(f'{inst} has no linear model: {lx} are not used.')
+    if cfg['gp'] is not None and gp:
+        if G is None:
+            raise ValueError(f'{inst} has a GP: give {lg} at the times t.')
+        G = np.asarray(G, float)
+        Gd = np.asarray((model.rv_data if inst in model.rv_inst_config else model.data)[inst]['G'])
+        G = G[:, 0] if G.ndim == 2 and Gd.ndim == 1 and G.shape[1] == 1 else G
+        if G.shape[0] != n or G.ndim != Gd.ndim:
+            raise ValueError(f'{lg}: shape {G.shape} for {n} times (the fitted GP regressor has shape '
+                             f'{Gd.shape}).')
+        out['G'] = G
+    elif G is not None and cfg['gp'] is None and strict:
+        raise ValueError(f'{inst} has no GP: {lg} are not used.')
+    if cfg['non_linear'] is not None:
+        if N is None:
+            if dataset.non_linear[inst]['regressor'] is not None:
+                raise ValueError(f'{inst} has a non-linear function of a regressor other than the time: '
+                                 f'give {ln} at the times t.')
+        else:
+            N = np.asarray(N, float)
+            if N.shape[0] != n:
+                raise ValueError(f'{ln}: {N.shape[0]} rows for {n} times.')
+            out['N'] = N
+    elif N is not None and strict:
+        raise ValueError(f'{inst} has no non-linear function: {ln} are not used.')
+    return out
+
+
 class _Evaluate:
     """juliet's ``results.lc`` / ``results.rv``: ``evaluate`` and the ``model`` dict."""
 
@@ -417,43 +468,23 @@ class _Evaluate:
                 comps['gp'] = gp
         return self._output(samples, comps, single, return_samples, return_err, alpha, return_components)
 
-    def _linear_inputs(self, inst, n, X, ntheta):
-        """Linear regressors at new times (standardised as the fitted ones)."""
-        if not ntheta:
-            if X is not None:
-                raise ValueError(f'{inst} has no linear model: LMregressors are not used.')
-            return None
-        if X is None:
-            raise ValueError(f'{inst} has a linear model: give LMregressors at the times t.')
-        X = np.asarray(X, float)
-        X = X[:, None] if X.ndim == 1 else X
-        if X.shape != (n, ntheta):
-            raise ValueError(f'LMregressors: shape {X.shape}, expected {(n, ntheta)}.')
-        st = self._fit.dataset.lm_stats.get(inst)
-        if st is not None:
-            X = (X - st[:, 0]) / st[:, 1]
-        return jnp.asarray(X)
-
-    def _gp_inputs(self, inst, n, G, Gd):
-        """GP regressors at new times (``Gd``: the fitted ones)."""
-        if G is None:
-            raise ValueError(f'{inst} has a GP: give GPregressors at the times t.')
-        G = np.asarray(G, float)
-        Gd = np.asarray(Gd)
-        G = G[:, 0] if G.ndim == 2 and Gd.ndim == 1 and G.shape[1] == 1 else G
-        if G.shape[0] != n or G.ndim != Gd.ndim:
-            raise ValueError(f'GPregressors: shape {G.shape} for {n} times (the fitted GP '
-                             f'regressor has shape {Gd.shape}).')
-        return jnp.asarray(G)
-
-    def _run_dict(self, key, one, x, cost):
-        """Run ``one`` returning a dict; the keys are fixed by a trace on the first draw."""
+    def _run_dict(self, key, one, x, cost, extra=None):
+        """Run ``one(q)`` (or ``one(q, extra)``) returning a dict over the draws ``x``; the keys
+        are fixed by a trace on the first draw. ``extra``: arrays passed to the compiled
+        function as an argument (new times and their inputs), so a later call with other
+        values uses them (of the same shapes, without compiling again)."""
         if key not in self._fn:
-            keys = sorted(jax.eval_shape(one, jnp.asarray(x[0])).keys())
-            self._fn[key] = (keys, jax.jit(jax.vmap(lambda q: tuple(one(q)[k] for k in keys))))
+            if extra is None:
+                keys = sorted(jax.eval_shape(one, jnp.asarray(x[0])).keys())
+                f = jax.jit(jax.vmap(lambda q: tuple(one(q)[k] for k in keys)))
+            else:
+                keys = sorted(jax.eval_shape(one, jnp.asarray(x[0]), extra).keys())
+                f = jax.jit(jax.vmap(lambda q, e: tuple(one(q, e)[k] for k in keys), in_axes=(0, None)))
+            self._fn[key] = (keys, f)
         keys, f = self._fn[key]
         b = max(1, int(_ELEMENTS // max(cost, 1)))
-        return dict(zip(keys, JaxEvaluator._map(f, x, b)))
+        g = f if extra is None else (lambda xc: f(xc, extra))
+        return dict(zip(keys, JaxEvaluator._map(g, x, b)))
 
     @staticmethod
     def _split(res):
@@ -538,24 +569,16 @@ class LCModel(_Evaluate):
                             return_components)
 
     def _new_inputs(self, inst, t, G, X, N, evaluate_transit, has_gp):
-        fit, m = self._fit, self._fit.model
-        cfg = m.config[inst]
-        out = {}
-        if evaluate_transit:
-            return out
-        if cfg['theta']:
-            out['X'] = self._linear_inputs(inst, t.size, X, len(cfg['theta']))
-        if has_gp:
-            out['G'] = self._gp_inputs(inst, t.size, G, m.data[inst]['G'])
-        if cfg['non_linear'] is not None:
-            if N is None:
-                if fit.dataset.non_linear[inst]['regressor'] is not None:
-                    raise ValueError(f'{inst} has a non-linear function: give NLregressors at the times t.')
-                N = t
-            out['N'] = jnp.asarray(np.asarray(N, float))
-        if cfg['ramp']:
-            out['ramp_x'] = jnp.asarray(t - float(np.min(np.asarray(m.data[inst]['t']))))
-        return out
+        """Arrays of ``inst`` at the times ``t`` as the model holds them for the data
+        (:meth:`JaxModel.inputs`), plus ``G_pred``: the GP inputs where the GP is predicted.
+        Regressors the instrument does not use are ignored (as before)."""
+        m = self._fit.model
+        cols = {} if evaluate_transit else regressors_at(self._fit.dataset, m, inst, t.size, X, G, N,
+                                                         gp=has_gp, strict=False)
+        d = m.inputs(inst, t, X=cols.get('X'), N=cols.get('N'))
+        if 'G' in cols:
+            d['G_pred'] = jnp.asarray(cols['G'])
+        return d
 
     def _at_data(self, inst, x, fixed, fkey, transit_only, has_gp, return_components, cost):
         m = self._fit.model
@@ -583,44 +606,51 @@ class LCModel(_Evaluate):
         return self._split(self._run_dict(key, one, x, cost))
 
     def _at_times(self, inst, x, fixed, fkey, t, inputs, transit_only, has_gp, return_components, cost):
+        """Models at new times: :meth:`JaxModel.components` on the arrays ``inputs`` (the
+        fit's own model), the GP conditioned on the residuals of the data and predicted at
+        ``inputs['G_pred']``. The arrays are an argument of the compiled function, so new
+        times of the same number reuse it."""
         m = self._fit.model
         cfg = m.config[inst]
-        tj = jnp.asarray(t)
 
-        def one(q):
+        def one(q, dd):
             pv = m.params(q, fixed)
-            M, lcs = m.planet_model(pv, inst, tj, parts=True)
-            det = m.dilute(pv, inst, M)
-            out = {}
-            lin = jnp.zeros_like(tj)
-            ramp = f = None
-            if not transit_only:
-                if cfg['theta']:
-                    lin = inputs['X'] @ jnp.stack([pv[k] for k in cfg['theta']])
-                det = det + lin
-                if cfg['ramp']:
-                    ramp = m.ramp(pv, inst, inputs['ramp_x'])
-                    det = det * ramp
-                if cfg['non_linear'] is not None:
-                    f = m.function(pv, inst, inputs['N'])
-                    det = det * f if cfg['multiplicative'] else det + f
+            win = {k[4:]: v for k, v in dd.items() if k.startswith('win_')}
+            if transit_only:
+                M, valid, lcs = m._planet(pv, inst, dd['t'], dd.get('t_super', dd['t']), win, parts=True)
+                det = m.dilute(pv, inst, M)
+                ones = jnp.ones_like(dd['t'])
+                lin, ramp, f = jnp.zeros_like(dd['t']), ones, ones
+            else:
+                c = m.components(pv, inst, dd)
+                det, valid, lin, ramp, f = c['model'], c['valid'], c['linear'], c['ramp'], c['function']
+            out = {'_valid': valid}
             if has_gp:
                 d = m.data[inst]
-                c = m.components(pv, inst)
-                g = m.gp_predict(pv, inst, d['G'], d['y'] - c['model'], c['variance'], inputs['G'], std=False)
+                c0 = m.components(pv, inst)
+                g = m.gp_predict(pv, inst, d['G'], d['y'] - c0['model'], c0['variance'], dd['G_pred'], std=False)
                 out['model'] = det + g
                 out['_deterministic'], out['_gp'] = det, g
             else:
                 out['model'] = det
             if return_components:
-                ones = jnp.ones_like(tj)
-                out.update(self._components(cfg, M, lcs, lin, ones if ramp is None else ramp,
-                                            ones if f is None else jnp.broadcast_to(f, tj.shape)))
+                if not transit_only:
+                    M, _, lcs = m._planet(pv, inst, dd['t'], dd.get('t_super', dd['t']), win, parts=True)
+                out.update(self._components(cfg, M, lcs, lin, ramp, f))
             return out
 
-        key = ('times', inst, fkey, t.size, transit_only, has_gp, return_components,
-               tuple(sorted(inputs)))
-        return self._split(self._run_dict(key, one, x, cost))
+        key = ('times', inst, fkey, transit_only, has_gp, return_components)
+        res = self._run_dict(key, one, x, cost, extra=inputs)
+        valid = res.pop('_valid').astype(bool)
+        if cfg['map'] and not valid.all():
+            # eclipse-map draws whose eclipse leaves the fit's windows (possible only for
+            # parameter_values a fit would reject): those draws without windows, exactly
+            nowin = {k: v for k, v in inputs.items() if not k.startswith('win_')}
+            redo = self._run_dict(key, one, np.atleast_2d(np.asarray(x, float))[~valid], cost, extra=nowin)
+            for k, v in redo.items():
+                if k in res:
+                    res[k][~valid] = v
+        return self._split(res)
 
     @staticmethod
     def _components(cfg, M, lcs, linear, ramp, function):
@@ -661,61 +691,45 @@ class RVModel(_Evaluate):
         fkey = None if fixed is None else tuple(sorted(fixed.items()))
         has_gp = cfg['gp'] is not None
         npts = int(d['t'].size)
-        nl = cfg['non_linear']
         if t is None:
-            tt, X, G = d['t'], d['X'], None
-            N = d.get('N')
+            dd = d
         else:
-            tt = jnp.asarray(np.asarray(t, float).ravel())
-            X = self._linear_inputs(inst, int(tt.size), LMregressors, len(cfg['theta']))
+            tt = np.asarray(t, float).ravel()
+            cols = regressors_at(self._fit.dataset, m, inst, tt.size, LMregressors, GPregressors, NLregressors)
+            dd = m.inputs(inst, tt, X=cols.get('X'), N=cols.get('N'))
             if has_gp:
-                G = self._gp_inputs(inst, int(tt.size), GPregressors, d['G'])
-            elif GPregressors is not None:
-                raise ValueError(f'{inst} has no GP: GPregressors are not used.')
-            else:
-                G = None
-            N = None
-            if nl is not None:
-                if NLregressors is None:
-                    if self._fit.dataset.non_linear[inst]['regressor'] is not None:
-                        raise ValueError(f'{inst} has a non-linear function: give NLregressors at the times t.')
-                    NLregressors = t
-                N = jnp.asarray(np.asarray(NLregressors, float))
-            elif NLregressors is not None:
-                raise ValueError(f'{inst} has no non-linear function: NLregressors are not used.')
+                dd['G_pred'] = jnp.asarray(cols['G'])
         mu = cfg['mu']
 
-        def one(q):
+        def one(q, dd):
+            # the fit's own model (rv_components) at the arrays dd: the data or new times
             pv = m.params(q, fixed)
-            r = m.rv_parts(pv, tt)
-            kep = jnp.zeros_like(tt)
+            c = m.rv_components(pv, inst, dd)
+            r = m.rv_parts(pv, dd['t'])
+            kep = jnp.zeros_like(dd['t'])
             for k in r['planets']:
                 kep = kep + k
-            det = kep + r['trend'] + pv[mu]
-            out = dict(keplerian=kep, trend=r['trend'], mu=jnp.asarray(pv[mu]))
+            out = dict(keplerian=kep, trend=r['trend'], mu=jnp.asarray(pv[mu]), model=c['model'])
             out.update({f'p{pp["n"]}': v for pp, v in zip(m.rv_config, r['planets'])})
             if cfg['theta']:
-                out['lm'] = X @ jnp.stack([pv[k] for k in cfg['theta']])
-                det = det + out['lm']
-            if nl is not None:
-                f = jnp.broadcast_to(m.function(pv, inst, N), tt.shape)
-                det = det * f if cfg['multiplicative'] else det + f
-                out['function'] = f
-            out['model'] = det
+                out['lm'] = c['linear']
+            if cfg['non_linear'] is not None:
+                out['function'] = c['function']
             if has_gp:
-                c = m.rv_components(pv, inst)
-                if G is None:
-                    g = m.gp_prediction(pv, inst, comp=c)
+                if 'G_pred' in dd:
+                    c0 = m.rv_components(pv, inst)
+                    g = m.gp_predict(pv, inst, d['G'], d['rv'] - c0['model'], c0['variance'], dd['G_pred'],
+                                     std=False)
                 else:
-                    g = m.gp_predict(pv, inst, d['G'], d['rv'] - c['model'], c['variance'], G, std=False)
-                out['model'] = det + g
-                out['_deterministic'], out['_gp'] = det, g
+                    g = m.gp_prediction(pv, inst, comp=c)
+                out['model'] = c['model'] + g
+                out['_deterministic'], out['_gp'] = c['model'], g
             return out
 
-        n = int(tt.size)
+        n = int(dd['t'].size)
         cost = n * (len(m.rv_config) + 4) + (npts * n if has_gp else 0) \
             + (npts * npts if has_gp and cfg['gp'] not in _gp.QUASISEP else 0)
-        key = ('rv', inst, fkey, None if t is None else n, has_gp)
-        samples, comps = self._split(self._run_dict(key, one, x, cost))
+        key = ('rv', inst, fkey, t is None, has_gp)
+        samples, comps = self._split(self._run_dict(key, one, x, cost, extra=dd))
         return self._finish(inst, samples, comps, has_gp, single, return_samples, return_err, alpha,
                             return_components)
