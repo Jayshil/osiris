@@ -111,6 +111,9 @@ class fit(MapFit):
     def _prepare(self, dataset, sampler, overwrite, options):
         """Everything before sampling: options, model, folder and inputs. Returns the
         results of an identical finished fit in ``out_folder``, or None."""
+        if getattr(dataset, 'forward', False):
+            raise ValueError('This dataset has times but no data (a forward-model dataset): use '
+                             'generate_forward_model(), or give y_lc / y_rv to fit.')
         name = sampler_name(sampler)
         if name is None:
             raise ValueError(f'Unknown sampler {sampler!r} (available: {list(SAMPLERS)}).')

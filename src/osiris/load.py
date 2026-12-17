@@ -142,7 +142,19 @@ class load:
         and juliet): the filter of every light curve with a thermal phase curve (kelp's
         ``cml11`` or Hu et al.'s ``abond`` priors); its band-integrated Planck function
         gives the planet's and the star's flux. Groups work.
+
+    Notes
+    -----
+    **Forward models.** Times without fluxes or RVs (``t_lc`` and/or ``t_rv``, no ``y_lc`` / ``y_rv``) give a
+    forward-model dataset: every prior must be fixed (``('fixed', value)`` or a number),
+    and :meth:`generate_forward_model` returns the model a fit of these priors would use,
+    at these times. Regressors, functions of your own, laws, supersampling, groups, maps
+    and filters are given as for a fit; ``yerr_lc`` / ``yerr_rv`` are optional (the errors
+    of the simulated noise, 0 if not given). Points with non-finite values raise
+    instead of being left out, and ``out_folder`` is refused.
     """
+
+    forward = False        # True: times only, every parameter fixed (generate_forward_model)
 
     def __init__(self, priors=None, input_folder=None, t_lc=None, y_lc=None, yerr_lc=None,
                  t_rv=None, y_rv=None, yerr_rv=None, GP_regressors_lc=None, linear_regressors_lc=None,
@@ -201,13 +213,30 @@ class load:
         # ---- instruments ------------------------------------------------------
         t_lc, y_lc, yerr_lc = (dict(v or {}) for v in (t_lc, y_lc, yerr_lc))
         t_rv, y_rv, yerr_rv = (dict(v or {}) for v in (t_rv, y_rv, yerr_rv))
+        # times without fluxes or RVs: a forward-model dataset (generate_forward_model)
+        self.forward = bool(t_lc or t_rv) and not y_lc and not y_rv
+        self.errors_given = {}
+        if self.forward:
+            for what, t, e in (('lc', t_lc, yerr_lc), ('rv', t_rv, yerr_rv)):
+                extra = sorted(set(e) - set(t))
+                if extra:
+                    raise ValueError(f'yerr_{what}: instruments {extra} have no times t_{what}.')
+            if self.out_folder is not None:
+                raise ValueError('out_folder: a forward-model dataset (times without y_lc / y_rv) has no '
+                                 'data to fit or save.')
+            y_lc = {n: np.ones(np.size(v)) for n, v in t_lc.items()}
+            y_rv = {n: np.zeros(np.size(v)) for n, v in t_rv.items()}
+            self.errors_given = {n: n in yerr_lc or n in yerr_rv for n in list(t_lc) + list(t_rv)}
+            yerr_lc = {n: yerr_lc.get(n, np.zeros(np.size(v))) for n, v in t_lc.items()}
+            yerr_rv = {n: yerr_rv.get(n, np.zeros(np.size(v))) for n, v in t_rv.items()}
         if set(t_lc) != set(y_lc) or set(t_lc) != set(yerr_lc):
             raise ValueError('t_lc, y_lc and yerr_lc must have the same instruments.')
         if set(t_rv) != set(y_rv) or set(t_rv) != set(yerr_rv):
             raise ValueError('t_rv, y_rv and yerr_rv must have the same instruments.')
         if not t_lc and not t_rv:
             raise ValueError('No data: give t_lc, y_lc, yerr_lc and/or t_rv, y_rv, yerr_rv '
-                             '(or lcfilename, rvfilename, input_folder).')
+                             '(or lcfilename, rvfilename, input_folder); for a forward model, the times '
+                             't_lc and/or t_rv alone.')
         self.inames_lc, self.inames_rv = list(t_lc), list(t_rv)
         for n in self.inames_lc + self.inames_rv:
             check_name(n)
@@ -253,6 +282,11 @@ class load:
         upri = normalise_priors(priors)
         if self.planet_maps:
             upri = expand_map_priors(upri, self.planet_maps)
+        if self.forward:
+            free = [k for k, p in upri.items() if str(p['distribution']).lower() != 'fixed']
+            if free:
+                raise ValueError(f'A forward model needs every parameter fixed; {len(free)} prior(s) are not: '
+                                 f'{free}. Give ("fixed", value) or a number.')
         self.priors, self.aliases = expand_group_priors(upri, self.groups, self.inames_lc + self.inames_rv)
         stray = stray_priors(self.priors, self.inames_lc, self.inames_rv)
         if stray:
@@ -409,6 +443,14 @@ class load:
         ok = np.isfinite(t) & np.isfinite(y) & np.isfinite(e)
         for v in cols.values():
             ok &= np.all(np.isfinite(v.reshape(t.size, -1)), axis=1)
+        if self.forward:
+            # the model is computed at every time given: nothing is left out
+            if not ok.all():
+                raise ValueError(f'{what} {n}: {int((~ok).sum())} of {t.size} points have non-finite times, '
+                                 'errors or regressors.')
+            if np.any(e < 0):
+                raise ValueError(f'{what} {n}: negative errors.')
+            min_points = 1
         if not ok.all():
             warnings.warn(f'{what} {n}: {int((~ok).sum())} of {t.size} points have non-finite '
                           'values and are left out.')
@@ -477,7 +519,11 @@ class load:
         model = JaxModel.from_fit(proxy, strict=False)
         missing = {k: v for k, v in model.missing.items() if not k.startswith('t_secondary_')}
         if missing or model.problems:
-            raise MissingPriorError(missing, model.problems)
+            err = MissingPriorError(missing, model.problems)
+            if self.forward:
+                from .forward import fixed_suggestions
+                err = fixed_suggestions(err)
+            raise err
 
     def model(self, strict=True, **options):
         """The :class:`~osiris.models.JaxModel` of this dataset (``options``: the model
@@ -556,6 +602,8 @@ class load:
         groups, maps and filters are not stored in these files (pass them again, as in
         juliet)."""
         from . import io as _io
+        if self.forward:
+            raise ValueError('A forward-model dataset has no data to save.')
         folder = folder or self.out_folder
         if folder is None:
             raise ValueError('No folder: give out_folder.')
@@ -627,3 +675,60 @@ class load:
         """
         from .fit import fit as _fit
         return _fit(self, sampler=sampler, overwrite=overwrite, **options)
+
+    # ------------------------------------------------------------------
+    # Forward models
+    # ------------------------------------------------------------------
+    def generate_forward_model(self, times=None, linear_regressors=None, GP_regressors=None,
+                               non_linear_regressors=None, yerr=None, gp=True, noise=False, seed=0,
+                               return_components=False, **options):
+        """Model of every instrument of a forward-model dataset (times given to ``load``
+        without fluxes or RVs, every prior fixed): the model a fit of these priors would
+        use, plus a draw of each GP and white noise if asked.
+
+        Parameters
+        ----------
+        times : dict, optional
+            ``{instrument: array}``: other times than those given to ``load``, for some or
+            all instruments (the others keep theirs). The model is then computed at these
+            times, with the regressors below at them; the ramp still counts from the first
+            time given to ``load``.
+        linear_regressors, GP_regressors, non_linear_regressors : dict, optional
+            ``{instrument: array}`` at the new ``times`` of an instrument with a linear
+            model (standardised as in ``load`` with ``standardise_lm=True``), a GP, or a
+            non-linear function of a regressor other than the time. At the times given to
+            ``load``, the regressors given there are used.
+        yerr : dict, optional
+            ``{instrument: array}``: errors at the new ``times`` (for ``noise``; needed
+            there for instruments with ``yerr_lc`` / ``yerr_rv`` given to ``load``).
+        gp : bool
+            Add a random draw of each instrument's GP (zero mean, the fixed
+            hyperparameters; nothing to condition it on). Default True. A draw at new
+            times is a new realisation, not the continuation of one at other times.
+        noise : bool
+            Add Gaussian white noise of variance ``yerr^2 + sigma_w^2`` (the jitter in ppm
+            for light curves, in the units of the RVs for RVs): simulated data.
+        seed : int
+            Seed of the GP draws and the noise. Each instrument has its own stream (from
+            ``seed`` and its position among the instruments given to ``load``), so new
+            times for one instrument leave the draws of the others unchanged.
+        return_components : bool
+            Return ``{instrument: {component: array}}`` instead of ``{instrument: model}``:
+            ``model`` (the total), ``deterministic`` (without GP and noise), ``gp``,
+            ``noise``, and as in ``results.lc.evaluate``: ``transit`` (the planets before
+            dilution), ``p1``, ``p2``, ..., ``lm``, ``ramp``, ``function``; for RVs
+            ``keplerian``, ``p1``, ..., ``trend``, ``mu``, ``lm``, ``function``.
+        **options
+            Model options of :meth:`fit`: ``light_travel_delay``, ``stellar_radius``,
+            ``ecclim``, ``pl``, ``pu``, ``ta`` (default: the middle of the RV times given
+            to ``load``).
+
+        Returns
+        -------
+        dict
+            ``{instrument: array}`` in the order of the times given, or the components.
+        """
+        from .forward import generate
+        return generate(self, times=times, linear_regressors=linear_regressors, GP_regressors=GP_regressors,
+                        non_linear_regressors=non_linear_regressors, yerr=yerr, gp=gp, noise=noise, seed=seed,
+                        return_components=return_components, **options)

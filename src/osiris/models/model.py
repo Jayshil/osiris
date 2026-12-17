@@ -726,6 +726,43 @@ class JaxModel:
             out['t_super'] = jnp.asarray(np.asarray(d['t'], float)[:, None] + off[None, :])
         return out
 
+    def inputs(self, inst, t, X=None, G=None, N=None, err=None):
+        """Arrays of a light-curve dataset or RV instrument ``inst`` at times ``t``, in the
+        form :attr:`data` (:attr:`rv_data`) holds them for the data, so that
+        :meth:`components` (:meth:`rv_components`) give the model there: linear
+        regressors ``X`` (``(n,)`` or ``(n, k)``, as the model uses them, i.e. already
+        standardised), GP inputs ``G`` (sorted for the celerite kernels), the regressor
+        ``N`` of a non-linear function (default ``t``) and errors ``err`` (default 0).
+        Fluxes and RVs are placeholders (1 and 0). The ramp counts from the first time
+        of the dataset, as at the data; supersampling and eclipse-map windows as at the
+        data."""
+        t = np.asarray(t, float).ravel()
+        e = np.zeros_like(t) if err is None else np.asarray(err, float).ravel()
+        X = np.zeros((t.size, 0)) if X is None else np.asarray(X, float)
+        X = X[:, None] if X.ndim == 1 else X
+        if inst in self.rv_inst_config:
+            cfg = self.rv_inst_config[inst]
+            d = dict(t=jnp.asarray(t), rv=jnp.zeros(t.size), err=jnp.asarray(e), X=jnp.asarray(X))
+            if cfg['non_linear'] is not None:
+                d['N'] = jnp.asarray(np.asarray(t if N is None else N, float))
+            if cfg['gp'] is not None:
+                G = np.asarray(G, float)
+                _gp.check_sorted(cfg['gp'], G, inst)
+                d['G'] = jnp.asarray(G)
+            return d
+        cfg = self.config[inst]
+        t_first = float(np.min(np.asarray(self.data[inst]['t'] - self.data[inst]['ramp_x'])))
+        d = dict(t=t, y=np.ones_like(t), e=e, X=X, ramp_x=t - t_first)
+        if cfg['gp'] is not None:
+            d['G'] = G
+        if cfg['non_linear'] is not None:
+            d['N'] = t if N is None else N
+        out = self._dataset_arrays(inst, d)
+        for pp in cfg['planets']:
+            if 'map' in pp:
+                out['win_' + pp['tag']] = jnp.asarray(self._map_window(pp, out.get('t_super', out['t'])))
+        return out
+
     def _map_windows(self, inst):
         """Eclipse windows of the planet maps of a dataset (needs every prior)."""
         out = self.data[inst]

@@ -52,6 +52,8 @@ sampler: gradients, fast, no evidence), and `'blackjax-nss'` (nested slice sampl
 - {doc}`06_eclipse_maps`: pixel maps and eigenmaps.
 - {doc}`10_ttvs_and_functions`: transit-timing variations, non-linear functions and
   extra likelihood terms of your own.
+- {doc}`forward_models`: the model with every parameter fixed, at times you choose;
+  simulated data (GP draws, white noise) for injection-recovery tests.
 
 **Fitting and results**
 
@@ -86,6 +88,7 @@ model
 05_eclipses_phase_curves
 06_eclipse_maps
 10_ttvs_and_functions
+forward_models
 ```
 
 ```{toctree}

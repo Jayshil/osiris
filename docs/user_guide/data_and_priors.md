@@ -83,7 +83,8 @@ priors = {
 ```
 
 juliet's dict form (`{'P_p1': {'distribution': 'normal', 'hyperparameters': [3.21,
-0.01]}}`) and juliet prior files (`priors='priors.dat'` or `priorfile=`) work too.
+0.01]}}`) and juliet prior files (`priors='priors.dat'` or `priorfile=`) work too. A
+number is a fixed value: `'ecc_p1': 0.` is `('fixed', 0.)`.
 
 | distribution | hyperparameters | |
 | --- | --- | --- |

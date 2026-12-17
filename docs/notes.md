@@ -1226,3 +1226,53 @@ fainter at egress, nearly antisymmetric), the fit (Delta delta -2102 +- 232 ppm 
 -2137), the correlated limb depths (-0.83), the t0 degeneracy (with t0 to 86 s: -60 +- 937
 ppm, t0 +48 s), circle against semicircles (lnZ +37.8 for the semicircles, BIC -9.4), and
 how to combine with phase curves.
+
+### 3.16 Forward models (2026-12-17)
+
+The user asked for forward models: `osiris.load` with the priors, every parameter fixed,
+and `dataset.generate_forward_model(...)` giving the model a fit would use, with the
+instrumental models (linear, GP) of the regressors given to `load`. Decisions, from the
+user: (1) a GP adds a random draw with the fixed hyperparameters; (2) `noise=True` adds
+Gaussian noise from `yerr_lc`/`yerr_rv` and `sigma_w` (simulated data); (3) fixed priors
+only, anything else raises; (4) the times go to `load`.
+
+- **Forward-model dataset** (`load.forward`): `t_lc` and/or `t_rv` without `y_lc` / `y_rv`.
+  Errors optional (0 if not given; `load.errors_given`). Placeholder fluxes 1 and RVs 0, so
+  every later step (groups, regressors, sorting by a 1D GP regressor, supersampling, maps,
+  filters, `MissingPriorError`) is the one of a fit. Differences: every prior must be fixed
+  (non-fixed ones listed, in the user's names); non-finite points raise instead of being
+  dropped (the output has one value per time given); `out_folder`, `save()` and `fit()`
+  (also through `fit_many`, in `fit._prepare`) are refused; missing-prior suggestions are
+  fixed values (`forward.fixed_suggestions`: jitters 0, otherwise the centre of the usual
+  suggestion: `mflux`/`theta` 0, `q1`/`q2` 0.5, `t_secondary` t0 + P/2, ...).
+- A number is now a fixed prior everywhere (`priors._one`; booleans refused).
+- `JaxModel.inputs(inst, t, X, G, N, err)`: the arrays of a dataset or RV instrument at any
+  times, built by `_dataset_arrays` (supersampled times, ramp counted from the dataset's
+  first time) plus the map windows. The forward model is `components` / `rv_components` on
+  these arrays, i.e. the likelihood's own code path. `LCModel._at_times` and
+  `RVModel.evaluate(t=...)` still assemble the model themselves (not changed here; they
+  could use `inputs` too).
+- `osiris/forward.py`: `generate` (jitted per instrument and option set, model cached per
+  options; `ta` defaults to the middle of the RV times given to `load`, as `fit` does).
+  GP draw: tinygp `GaussianProcess(kernel, X, diag=1e-10 k(0)).sample(key)` (the jitter makes
+  the Cholesky factor exist without white noise; 1e-5 of the GP amplitude). Noise:
+  `sqrt(variance)` (`err^2 + sigma_w^2`, ppm for light curves) times a normal draw. Keys:
+  `fold_in(PRNGKey(seed), instrument index)`, split into GP and noise. Outputs are put back
+  in the order of the times given (GP sorting). Parameters a fit would reject (`valid`
+  False) raise. New times: `times`, `linear_regressors` (standardised with `lm_stats`),
+  `GP_regressors`, `non_linear_regressors`, `yerr` (required with `noise=True` where `load`
+  had errors), all keyed by instrument (groups work).
+- `examples/simulate.model_light_curve` now uses it (identical to 4e-16 on example 9's
+  truth).
+- Tests (`tests/test_forward.py`, 9 quick in 11 s + 1 slow in 17 s): light curves (two
+  planets, group, shared p, standardised linear model, ramp, multiplicative function,
+  supersampling, dilution) and RVs (two planets, `secosomega`, quadratic trend, linear model,
+  additive function of an activity regressor) equal `components` / `rv_components` of an
+  ordinary dataset with the same priors (1e-15 / 1e-12), and the composition by hand; new
+  times (reversed subset) equal the load times; supersampled model on a fine grid; eclipse +
+  Cowan & Agol with the `t_secondary` suggestion and light-travel delay; a pixel eclipse map
+  at new times; GP draws seeded, in the order given (unsorted regressor), covariance of 3000
+  draws = the Matern kernel; george kernel amplitude in ppm; noise sd = sqrt(yerr^2 +
+  sigma_w^2) to 2%; every error. Slow: simulate with noise, fit with NUTS, the truth within 4
+  sigma.
+- Docs: `docs/user_guide/forward_models.md`, the API page, README, the priors page (numbers).

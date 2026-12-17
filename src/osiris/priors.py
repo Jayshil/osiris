@@ -2,8 +2,9 @@
 
 Prior formats accepted wherever priors are passed: juliet's dict
 ``{name: {'distribution': ..., 'hyperparameters': ...}}``, the short form
-``{name: (distribution, hyperparameters)}``, or the path of a prior file in
-juliet's format (:func:`osiris.io.read_prior_file`).
+``{name: (distribution, hyperparameters)}``, a number for a fixed value
+(``{name: 3.2}`` is ``('fixed', 3.2)``), or the path of a prior file in juliet's
+format (:func:`osiris.io.read_prior_file`).
 
 Every prior the model needs must be given: nothing is added for you. A fit
 with missing priors stops with a :class:`MissingPriorError` that lists all of
@@ -139,7 +140,10 @@ def _one(v):
                 'hyperparameters': v['hyperparameters']}
     if isinstance(v, (tuple, list)) and len(v) == 2 and isinstance(v[0], str):
         return {'distribution': v[0].lower(), 'hyperparameters': v[1]}
-    raise ValueError(f'Prior {v!r} not understood; use (distribution, hyperparameters).')
+    if isinstance(v, (int, float, np.integer, np.floating)) and not isinstance(v, bool):
+        return {'distribution': 'fixed', 'hyperparameters': float(v)}      # a bare number: fixed
+    raise ValueError(f'Prior {v!r} not understood; use (distribution, hyperparameters), or a number '
+                     'for a fixed value.')
 
 
 def normalise_priors(priors):

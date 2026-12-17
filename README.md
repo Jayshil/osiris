@@ -48,6 +48,10 @@ quantities, convergence reports, noise and residual tables, and plots of full
 models, phase-folded light curves and RVs, GPs, noise against bin size, corner
 plots and maps.
 
+**Forward models:** `osiris.load` with times only and every prior fixed, then
+`dataset.generate_forward_model()`: the model a fit would use, at any times, with
+GP draws and white noise for simulated data (`noise=True`).
+
 Named after HD 209458 b ("Osiris"). This package is not related to the OSIRIS
 instruments on Keck and on the GTC.
 

@@ -80,13 +80,8 @@ def dipole_map_eclipse(t, t0, per, p, a, b, level, amp, lon0):
 def model_light_curve(t, values, instrument='CH', filters=None):
     """Light curve of osiris's model with all parameters fixed at ``values`` (a dict of
     prior names), for an instrument ``instrument`` observed at times ``t``: e.g. the
-    physical phase curves, which have no closed form."""
-    import jax.numpy as jnp
-    t = np.asarray(t, float)
-    priors = {k: ('fixed', float(v)) for k, v in values.items()}
-    ds = osiris.load(priors=priors, t_lc={instrument: t}, y_lc={instrument: np.ones_like(t)},
-                     yerr_lc={instrument: np.full(t.size, 1e-4)},
+    physical phase curves, which have no closed form. The planets alone (before dilution
+    and systematics), from osiris's forward model."""
+    ds = osiris.load(priors=dict(values), t_lc={instrument: np.asarray(t, float)},
                      filters=None if filters is None else {instrument: filters})
-    m = ds.model()
-    pv = {k: jnp.asarray(float(v)) for k, v in values.items()}
-    return np.asarray(m.planet_model(pv, instrument, jnp.asarray(t)))
+    return ds.generate_forward_model(return_components=True)[instrument]['transit']
