@@ -37,8 +37,13 @@ conventions) and the ``rv_slope`` / ``rv_quad`` trends. ``light_travel_delay``
 (with ``stellar_radius``) places eclipses and phase curves at the times
 delayed by the light travel across the orbit, as juliet does.
 
-juliet models that osiris does not have (catwoman transits, global models)
-raise ``NotImplementedError``.
+Asymmetric (catwoman) transits: ``p1_p<n>`` and ``p2_p<n>`` priors (with
+juliet's instrument suffixes, ``p2`` with that of ``p1``) and ``phi_p<n>`` make the
+planet two semicircles (:func:`.planet.catwoman_flux`); its eclipse and phase
+curves use the circle of the same area, ``sqrt((p1^2 + p2^2) / 2)``.
+
+juliet models that osiris does not have (global models) raise
+``NotImplementedError``.
 
 Ported from jstark ``fitting/jaxfit/model.py`` (commit 4b13bd2).
 """
@@ -64,8 +69,6 @@ __all__ = ['JaxModel']
 _LOG2PI = np.log(2. * np.pi)
 # variance of padded points in GP likelihoods of batched fits (relative flux^2): they decouple
 _PAD_VARIANCE = 1e20
-_UNSUPPORTED = (('p1', 'catwoman transits'),
-                ('p2', 'catwoman transits'), ('phi', 'catwoman transits'))
 
 
 def _extra_function(f):
@@ -187,10 +190,11 @@ class JaxModel:
         self._single = laws.pop('__single__', False)
         self.missing, self.problems = {}, []
         # light-curve planets are those with b_ or r1_ priors (juliet): others are ignored
-        for i in sorted(set(self._planet_numbering(('p', 'fp', 'a'))) - set(self.planets)):
+        for i in sorted(set(self._planet_numbering(('p', 'p1', 'p2', 'fp', 'a'))) - set(self.planets)):
             self._need(f'b_p{i}', f'impact parameter of p{i}: light-curve priors of p{i} are only '
                        'used for planets with a b_ (or r1_) prior')
         self.config = {n: self._dataset_config(n, laws.get(n), data[n]) for n in self.names}
+        self._check_catwoman()
         self.data = {n: self._dataset_arrays(n, d) for n, d in data.items()}
         self._rv_setup(rvs or {}, ta)
         if not self.missing and not self.problems:
@@ -248,9 +252,6 @@ class JaxModel:
     def _check_supported(self):
         for k in self.priors:
             head = k.split('_')[0]
-            for prefix, what in _UNSUPPORTED:
-                if head == prefix and (prefix not in ('p1', 'p2') or re.fullmatch(r'p\d+', k.split('_')[1] if '_' in k else '')):
-                    raise NotImplementedError(f'{what} ({k}) are not available in osiris.')
             if k.split('_')[-1] in ('lc', 'rv') and head in ('GP', 'sigma'):
                 raise NotImplementedError(f'Global juliet models ({k}) are not available in osiris '
                                           '(give each instrument its own GP; hyperparameters '
@@ -456,9 +457,35 @@ class JaxModel:
                 pp['ttv'] = any(e[0] == inst for e in self.ttv.get(tag, {}).get('entries', ()))
                 pp['ecc'] = self._need_orbit(tag, f'light curve of {inst}')
                 pp['efficient'] = f'r1_{tag}' in P
+                s1, s2 = _planet_suffix(P, 'p1_', inst, tag), _planet_suffix(P, 'p2_', inst, tag)
+                pp['catwoman'] = (s1 is not None or s2 is not None) and not pp['efficient']
                 if pp['efficient']:
                     pp['r1'], pp['r2'] = f'r1_{tag}', f'r2_{tag}'
                     self._need(pp['r2'], f'r1/r2 parametrisation of {tag}', ('uniform', [0., 1.]))
+                    if s1 is not None or s2 is not None:
+                        self.problems.append(
+                            f'Planet {tag}: catwoman radii (p1_{tag}, p2_{tag}) with the r1/r2 '
+                            f'parametrisation are not available (nor in juliet); give b_{tag} instead '
+                            f'of r1_{tag}/r2_{tag}.')
+                elif pp['catwoman']:
+                    # juliet looks p2 up with the suffix of p1
+                    sfx = s1 if s1 is not None else s2
+                    pp['p1'], pp['p2'] = f'p1_{tag}{sfx}', f'p2_{tag}{sfx}'
+                    pp['b'], pp['phi'] = f'b_{tag}', f'phi_{tag}'
+                    for k, which in ((pp['p1'], 'first'), (pp['p2'], 'second')):
+                        self._need(k, f'radius of the {which} semicircle of {tag} in {inst} '
+                                   f'(catwoman; p2 has the instrument suffix of p1, as in juliet)')
+                    self._need(pp['b'], f'impact parameter of {tag}')
+                    self._need(pp['phi'], f'angle of the limbs of {tag} (catwoman, deg; 90: '
+                               'p1 = trailing (evening), p2 = leading (morning) limb)', ('fixed', 90.))
+                    sp = _planet_suffix(P, 'p_', inst, tag)
+                    if sp is not None:
+                        self.problems.append(
+                            f'Dataset {inst}: p_{tag}{sp} and catwoman radii {pp["p1"]}/{pp["p2"]} '
+                            f'for {tag}: give one or the other.')
+                    if has_map and tag in has_map:
+                        self.problems.append(f'Dataset {inst}: a planet map and catwoman radii for '
+                                             f'{tag} are not available together.')
                 else:
                     sp = _planet_suffix(P, 'p_', inst, tag)
                     pp['p'], pp['b'] = f'p_{tag}{sp or ""}', f'b_{tag}'
@@ -545,6 +572,25 @@ class JaxModel:
         cfg['supersample'] = self.supersample.get(inst)
         self._gp_config(inst, cfg, d)
         return cfg
+
+    def _check_catwoman(self):
+        """``phi_p<n>`` priors: used by a catwoman planet, and within catwoman's range
+        [-90, 90] deg (``(p1, p2, phi)`` and ``(p2, p1, phi -+ 180)`` are the same planet)."""
+        used = {pp['tag'] for cfg in self.config.values() for pp in cfg['planets'] if pp.get('catwoman')}
+        for k, pr in self.priors.items():
+            parts = k.split('_')
+            if parts[0] != 'phi' or len(parts) != 2 or not re.fullmatch(r'p\d+', parts[1]):
+                continue
+            if parts[1] not in used:
+                self.problems.append(f'{k} is not used: it is the angle of the limbs of a catwoman '
+                                     f'planet (p1_{parts[1]} and p2_{parts[1]} priors).')
+                continue
+            kind = str(pr['distribution']).lower()
+            h = np.atleast_1d(np.asarray(pr['hyperparameters'], float))
+            if (kind == 'fixed' and abs(h[0]) > 90.) or (kind == 'uniform' and (h[0] < -90. or h[1] > 90.)):
+                self.problems.append(f'{k}: catwoman\'s angle must lie in [-90, 90] deg (got {kind} '
+                                     f'{list(h)}); beyond it the two semicircles swap (p1, p2, phi) '
+                                     '-> (p2, p1, phi -+ 180).')
 
     def _band(self, inst):
         """Band-integrated Planck table of the filter of ``inst`` (built once)."""
@@ -761,6 +807,9 @@ class JaxModel:
         P, t0 = pv[pp['P']], pv[pp['t0']]
         if pp['efficient']:
             b, p = orbit.reverse_bp(pv[pp['r1']], pv[pp['r2']], self.pl, self.pu)
+        elif pp.get('catwoman'):
+            # the circle of the same area (eclipses, phase curves)
+            b, p = pv[pp['b']], jnp.sqrt(0.5 * (pv[pp['p1']] ** 2 + pv[pp['p2']] ** 2))
         else:
             b, p = pv[pp['b']], pv[pp['p']]
         a = orbit.a_from_rho(pv['rho'], P) if pp['a'] == 'rho' else pv[pp['a']]
@@ -777,7 +826,8 @@ class JaxModel:
     def geometry(self, pv, inst, n):
         """Orbit of planet number ``n`` in the model of dataset ``inst``: ``P``, ``t0``,
         ``p``, ``a``, ``b``, ``inc`` (deg), ``ecc``, ``w`` (deg), ``t_secondary`` (fitted,
-        or from ``t0`` and the orbit as batman computes it)."""
+        or from ``t0`` and the orbit as batman computes it); for a catwoman planet also
+        ``p1``, ``p2``, ``phi`` (deg), with ``p`` the radius of the same area."""
         pp = next((q for q in self.config[inst]['planets'] if q['n'] == n), None)
         if pp is None:
             raise KeyError(f'Dataset {inst} has no model of planet p{n}.')
@@ -788,8 +838,11 @@ class JaxModel:
             tsec = pv[pp['t_secondary']]
         else:
             tsec = orbit.t_secondary_from_t0(t0, P, ecc, wr)
-        return dict(P=P, t0=t0, p=p, a=a, b=b, inc=jnp.degrees(jnp.arccos(cosi)), ecc=ecc, w=w,
-                    t_secondary=tsec)
+        out = dict(P=P, t0=t0, p=p, a=a, b=b, inc=jnp.degrees(jnp.arccos(cosi)), ecc=ecc, w=w,
+                   t_secondary=tsec)
+        if pp.get('catwoman'):
+            out.update(p1=pv[pp['p1']], p2=pv[pp['p2']], phi=pv[pp['phi']])
+        return out
 
     def _planet(self, pv, inst, t, tt, win=None, parts=False):
         """``(M, valid)``: the sum of the planet models of a dataset before dilution
@@ -819,13 +872,22 @@ class JaxModel:
                     tt = t if tt_in.ndim == 1 else tt_in - shift[:, None]
                 wr = jnp.radians(w)
                 cosi = (b / a) * (1. + ecc * jnp.sin(wr)) / (1. - ecc ** 2)
-                valid = valid & (ecc <= self.ecclim) & ~((b > 1. + p) | (cosi >= 1.))
+                pmin = p
+                if pp.get('catwoman'):
+                    p1, p2, phi = pv[pp['p1']], pv[pp['p2']], pv[pp['phi']]
+                    pmin = jnp.minimum(p1, p2)             # juliet's p for catwoman
+                    valid = valid & (pmin >= 0.) & (jnp.abs(phi) <= 90.)
+                valid = valid & (ecc <= self.ecclim) & ~((b > 1. + pmin) | (cosi >= 1.))
                 cosi = jnp.clip(cosi, -1., 1.)
 
                 def mean_ss(x):
                     return x.mean(axis=-1) if x.ndim == 2 else x
 
-                if cfg['transit'] or cfg['traneclipse'] or (cfg['map'] and cfg['law'] is not None):
+                if (cfg['transit'] or cfg['traneclipse']) and pp.get('catwoman'):
+                    X, Y, front, psi = orbit.catwoman_position(tt, t0, P, a, cosi, ecc, wr)
+                    tr = mean_ss(planet.catwoman_flux(cfg['law'], u, X, Y, p1, p2,
+                                                      jnp.radians(phi) + psi, front))
+                elif cfg['transit'] or cfg['traneclipse'] or (cfg['map'] and cfg['law'] is not None):
                     z, _ = orbit.sky_separation(tt, t0, P, a, cosi, ecc, wr, secondary=False)
                     tr = mean_ss(planet.transit_flux(cfg['law'], u, z.ravel(), p).reshape(z.shape))
                 if 'map' in pp:

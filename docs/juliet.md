@@ -28,6 +28,9 @@ results = dataset.fit(sampler='blackjax-nuts')     # or 'blackjax-nss', 'blackja
 | ramps | non-linear functions | also `rampamp_`/`ramptau_` priors |
 | Matern GP | celerite's eps = 0.01 approximation | exact Matern-3/2 |
 | george GPs | approximate HODLR solver | exact |
+| catwoman transits (`p1_`, `p2_`, `phi_`) | catwoman, its integration step fixed at juliet's initial radii (about 1 ppm elsewhere) | osiris's own integral, to 0.1 ppm of catwoman with a fine step; `phi` beyond [-90, 90] refused or rejected |
+| catwoman with an eclipse or phase curve | not available | the eclipse and phase curves use the circle of the same area as the two semicircles |
+| catwoman at mid-transit | catwoman 1.1.0 is off by up to ~500 ppm within ~1e-7 R* of the conjunction (b > 0, phi ≠ 90; a data point exactly at t0) | exact there |
 | non-linear functions of RV instruments | read, not applied (2.2.10) | applied |
 | TTVs of several planets in one instrument | the last planet's shifted times for all | each planet's own times |
 | `T_` TTV priors | `P_`/`t0_` priors still needed elsewhere | `P_`, `t0_` derived for every dataset; priors on them refused |
@@ -47,7 +50,6 @@ results = dataset.fit(sampler='blackjax-nuts')     # or 'blackjax-nss', 'blackja
 - One GP over the combined residuals of all instruments (`GP_..._lc`,
   `GP_..._rv`): give each instrument its own GP, with hyperparameters shared
   by naming several instruments.
-- catwoman transits (`p1_`, `p2_`, `phi_`): a `NotImplementedError`.
 - dynesty-specific results (`results.posteriors['dynesty_output']`, ...).
 
 ## What is new

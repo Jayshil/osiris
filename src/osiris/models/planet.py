@@ -7,6 +7,9 @@
   ``nonlinear``): the occulted flux is integrated over the stellar radius
   with Gauss-Legendre quadrature (batman integrates numerically too, to
   1 ppm by default).
+* Asymmetric transits (catwoman; Jones & Espinoza 2020, Espinoza & Jones 2021):
+  a planet of two semicircles of different radii, integrated over the stellar
+  radius in closed-form arcs (:func:`catwoman_flux`).
 * Eclipses: the uniform planet disk occulted by the star (batman
   ``secondary``): ``1 + fp * visible fraction``.
 
@@ -17,8 +20,8 @@ import numpy as np
 import jax.numpy as jnp
 from jaxoplanet.core.limb_dark import light_curve as _poly_ld
 
-__all__ = ['LD_LAWS', 'ld_coefficients', 'transit_flux', 'eclipse_visible', 'overlap_area',
-           'cowan_agol', 'sine_phase_curve']
+__all__ = ['LD_LAWS', 'ld_coefficients', 'transit_flux', 'catwoman_flux', 'eclipse_visible',
+           'overlap_area', 'cowan_agol', 'sine_phase_curve']
 
 # law -> number of coefficients (batman names; 'power-2' is accepted as 'power2')
 LD_LAWS = {'linear': 1, 'quadratic': 2, 'squareroot': 2, 'logarithmic': 2, 'exponential': 2,
@@ -155,6 +158,96 @@ def transit_flux(law, u, z, p):
     else:
         lc = 1. - _numeric_deficit(law, u, z, pa)
     return jnp.where(p < 0, 2. - lc, lc)
+
+
+# Gauss-Legendre nodes per sub-interval of the two-semicircle integral (between the radii
+# where the covered arc changes form): <= 0.01 ppm from the converged value (0.1 ppm for the
+# exponential law, singular at the limb); 12 nodes: 0.03 ppm, 8: 0.3 ppm
+_NCW = 16
+_CW_X, _CW_W = np.polynomial.legendre.leggauss(_NCW)
+
+
+def _acos(c):
+    """arccos clipped to [-1, 1], with finite gradients at the ends."""
+    ok = jnp.abs(c) < 1.
+    return jnp.where(ok, jnp.arccos(jnp.where(ok, c, 0.)), jnp.where(c >= 1., 0., jnp.pi))
+
+
+def _norm(x, y):
+    """sqrt(x^2 + y^2) with a finite gradient at 0."""
+    q = x ** 2 + y ** 2
+    return jnp.where(q > 0., jnp.sqrt(jnp.where(q > 0., q, 1.)), 0.)
+
+
+def _arc_overlap(w1, delta, w2):
+    """Length (radians) of the intersection of two arcs of a circle, half-widths ``w1``,
+    ``w2`` in [0, pi], centres ``delta`` apart."""
+    delta = jnp.mod(delta + jnp.pi, 2. * jnp.pi) - jnp.pi
+    out = 0.
+    for k in (-1., 0., 1.):
+        c = delta + 2. * jnp.pi * k
+        out = out + jnp.maximum(0., jnp.minimum(w1, c + w2) - jnp.maximum(-w1, c - w2))
+    return out
+
+
+def catwoman_flux(law, u, X, Y, p1, p2, angle, front=True):
+    """Relative stellar flux occulted by two semicircles (catwoman; Jones & Espinoza 2020).
+
+    The planet, centred at ``(X, Y)`` (stellar radii, sky plane), is two half-disks of
+    radii ``p1`` and ``p2`` on either side of a line through its centre at ``angle``
+    (radians, from the X axis; catwoman's ``phi + psi``). ``p1`` is on the side of the
+    normal ``(-sin angle, cos angle)``: with catwoman's ``phi = 90`` deg, the side away
+    from the direction of motion (the trailing limb). ``front``: False where the planet
+    is behind the star (flux 1).
+
+    For each circle of radius ``r`` about the star's centre, the covered arc is the
+    overlap of the arc inside the planet's disk and the arc inside the half-plane, in
+    closed form; the stellar intensity times that arc is integrated over ``r`` with
+    Gauss-Legendre quadrature between the radii where the covered arc changes form
+    (tangencies with the disks and the line, and the ends of the diameter), each
+    sub-interval with nodes clustered at its ends. All of batman's limb-darkening laws.
+    Equal radii give :func:`transit_flux` (to 0.02 ppm).
+    """
+    X, Y, angle, front = jnp.broadcast_arrays(jnp.asarray(X, float), jnp.asarray(Y, float),
+                                              jnp.asarray(angle, float), jnp.asarray(front))
+    d = _norm(X, Y)
+    beta = jnp.arctan2(Y, jnp.where(d > 0., X, 1.))  # direction of the planet
+    e = (jnp.cos(angle), jnp.sin(angle))              # the dividing line
+    gamma = angle + 0.5 * jnp.pi                      # its normal, towards the p1 side
+    s = X * (-e[1]) + Y * e[0]                        # n . C, the line's signed distance
+    # radii where the covered arc changes form
+    corners = [_norm(X + sg * R * e[0], Y + sg * R * e[1]) for R in (p1, p2) for sg in (1., -1.)]
+    # all within the planet's reach [d - max(p), d + max(p)] on the disk, whose ends are
+    # among them (the first: 0 when the planet covers the centre)
+    r_lo = jnp.maximum(d - jnp.maximum(p1, p2), 0.)
+    r_hi = jnp.minimum(d + jnp.maximum(p1, p2), 1.)
+    br = jnp.stack([r_lo, jnp.abs(d - p1), d + p1, jnp.abs(d - p2), d + p2, jnp.abs(s)]
+                   + corners, axis=-1)
+    br = jnp.sort(jnp.clip(br, r_lo[..., None], r_hi[..., None]), axis=-1)
+    lo, hi = br[..., :-1], br[..., 1:]
+    th = 0.5 * np.pi * (_CW_X + 1.)                   # r = lo + (hi - lo)(1 - cos th) / 2
+    r = lo[..., None] + (hi - lo)[..., None] * 0.5 * (1. - jnp.cos(th))
+    dr = (hi - lo)[..., None] * 0.5 * jnp.sin(th) * (0.5 * np.pi * _CW_W)
+    ex = (Ellipsis, None, None)
+    dd, bb, gg, ss = d[ex], beta[ex], gamma[ex], s[ex]
+    rs = jnp.where(r > 0., r, 1.)
+    ds = jnp.where(dd > 0., dd, 1.)
+
+    def disk(R):                                       # half-width of the arc inside a disk
+        c = (rs ** 2 + dd ** 2 - R ** 2) / (2. * rs * ds)
+        return jnp.where(dd > 0., _acos(c), jnp.where(r < R, jnp.pi, 0.))
+
+    lam = _acos(ss / rs)                               # half-width of the arc on the p1 side
+    cover = (_arc_overlap(disk(p1), gg - bb, lam)
+             + _arc_overlap(disk(p2), gg + jnp.pi - bb, jnp.pi - lam))
+    mu_n = 0.5 * (_GN_X + 1.)
+    total = 2. * jnp.pi * jnp.sum(0.5 * _GN_W * intensity(law, u, mu_n) * mu_n)
+    # nodes of empty sub-intervals (r = 1 there for a planet off the disk) get a harmless
+    # radius: sqrt(1 - r^2) and some laws are singular at r = 1
+    used = (hi > lo)[..., None] & (r < 1.)
+    I = intensity(law, u, jnp.sqrt(jnp.where(used, 1. - r ** 2, 0.5)))
+    deficit = jnp.sum(jnp.where(used, I * r * cover * dr, 0.), axis=(-2, -1)) / total
+    return jnp.where(front, 1. - deficit, 1.)
 
 
 def cowan_agol(t, t_secondary, per, fp, C1, D1, C2, D2):

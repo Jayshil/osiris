@@ -16,6 +16,7 @@ Run them from this folder, e.g. `python 01_transit.py`. Times on a laptop CPU
 | [`07_samplers_evidence.py`](07_samplers_evidence.py) | NUTS and nested sampling, ln Z by both, BIC | 30 s |
 | [`08_ttvs_and_your_own_functions.py`](08_ttvs_and_your_own_functions.py) | TTVs, an extra log-likelihood term, an RV non-linear function | 1 min |
 | [`09_physical_phase_curves.py`](09_physical_phase_curves.py) | an optical phase curve: Lambertian reflection + kelp thermal emission, against Hu et al. (2015); a bandpass, BIC | 7 min |
+| [`10_asymmetric_transit.py`](10_asymmetric_transit.py) | an asymmetric (catwoman) transit: morning and evening limbs, their depths and difference, the time of transit from an ephemeris, against a circular planet (evidence) | 3.5 min |
 
 The [tutorials](../docs/tutorials/index.md) run them as notebooks, and the
 [user guide](../docs/user_guide/index.md) explains each topic. A second run

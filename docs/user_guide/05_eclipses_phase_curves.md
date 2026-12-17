@@ -21,6 +21,10 @@ As in juliet, the priors decide, per instrument:
 priors are per planet and instrument: `fp_p1` for all instruments,
 `fp_p1_MIRI` for one; `C1_p1_MIRI`, `phaseoffset_p1_MIRI` likewise.
 
+Any of these may go with an asymmetric (catwoman) transit, `p1_`/`p2_`/`phi_` priors
+instead of `p_` ({doc}`01_transits`): the transit is then the two semicircles, and the
+eclipse and the phase curves use the circle of the same area, `sqrt((p1² + p2²) / 2)`.
+
 ## Physical phase curves
 
 Tutorial: {doc}`/tutorials/06_physical_phase_curves`. Script:

@@ -81,7 +81,7 @@ checkpoints and resume; many fits of one model at once with {func}`osiris.fit_ma
 quantities, convergence reports, noise and residual tables, and plots of full models,
 phase-folded light curves and RVs, GPs, noise against bin size, corner plots and maps.
 
-The models are tested against juliet, batman, radvel, celerite, george, kelp and
+The models are tested against juliet, batman, catwoman, radvel, celerite, george, kelp and
 dynesty.
 
 ```{note}

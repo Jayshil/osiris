@@ -21,6 +21,15 @@ def transit(t, t0, per, p, a, b, q1, q2, ecc=0., w=90.):
     return np.asarray(planet.transit_flux('quadratic', u, z, p))
 
 
+def asymmetric_transit(t, t0, per, p1, p2, phi, a, b, q1, q2, ecc=0., w=90.):
+    """Transit of a planet with two semicircles (catwoman): ``p1`` and ``p2`` the radii,
+    ``phi`` (degrees) catwoman's angle (90: ``p1`` trailing / evening limb)."""
+    X, Y, front, psi = orbit.catwoman_position(np.asarray(t, float), t0, per, a, _cosi(a, b, ecc, w),
+                                               ecc, np.radians(w))
+    u = planet.ld_coefficients('quadratic', [q1, q2], 'kipping2013')
+    return np.asarray(planet.catwoman_flux('quadratic', u, X, Y, p1, p2, np.radians(phi) + psi, front))
+
+
 def eclipse_visible(t, t0, per, p, a, b, ecc=0., w=90.):
     """Visible fraction of the planet's disk (1 out of eclipse, 0 in full eclipse)."""
     wr = np.radians(w)

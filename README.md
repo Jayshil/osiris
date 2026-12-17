@@ -25,7 +25,8 @@ results.plots().full_model_lc()
 ```
 
 **Models:** transits (linear, quadratic, square-root, logarithmic,
-exponential, power-2 and non-linear limb darkening), eclipses, sinusoidal,
+exponential, power-2 and non-linear limb darkening), asymmetric (catwoman)
+transits with different morning and evening limbs, eclipses, sinusoidal,
 Cowan & Agol, Lambertian, kelp (reflection and thermal) and Hu et al. (2015)
 phase curves, light-travel delay, supersampling, dilution, any
 number of planets, eclipse maps (pixels or eigenmaps, positive maps),
@@ -77,7 +78,7 @@ PyPI (not released yet); import it as `import osiris`.
 
 **Status:** in development (0.1.0.dev0). The models and samplers come from the
 JAX back end of [jstark](https://github.com/Jayshil/jstark) and are tested
-against juliet, batman, radvel, celerite, george and dynesty.
+against juliet, batman, catwoman, radvel, celerite, george and dynesty.
 
 ## Tests
 
@@ -87,7 +88,7 @@ pytest -m slow         # sampler runs (about 20 minutes)
 pytest -m ''           # everything
 ```
 
-Tests marked `reference` compare with juliet, batman, radvel, celerite,
+Tests marked `reference` compare with juliet, batman, catwoman, radvel, celerite,
 george and dynesty, and are skipped when those are not installed.
 
 ## Licence

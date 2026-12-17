@@ -23,6 +23,7 @@ Ported from jstark ``jstark/fitting/fit.py`` (``BroadbandFit``, commit 4b13bd2).
 """
 import json
 import os
+import re
 import warnings
 
 import numpy as np
@@ -434,7 +435,8 @@ class fit(MapFit):
         """Table of parameters: fitted (median and 68% interval), fixed and derived.
 
         Derived: transit times of ``dt_`` TTV priors, period and time of transit of
-        ``T_`` TTV priors, transit depth ``(Rp/R*)^2`` and eclipse depth (ppm), ``a/R*``
+        ``T_`` TTV priors, transit depth ``(Rp/R*)^2`` and eclipse depth (ppm), for
+        catwoman radii the limb depths and their difference (:meth:`_catwoman_rows`), ``a/R*``
         from ``rho``, the inclination, eccentricity and omega from other
         parametrisations, and for a Cowan & Agol phase curve the nightside
         flux, maximum, minimum and peak-to-peak amplitude (ppm) and the phase
@@ -470,6 +472,7 @@ class fit(MapFit):
                              *q(np.asarray(post[k]) ** 2 * 1e6), 'derived'))
             if parts[0] == 'fp':
                 rows.append((k + '_ppm', *q(np.asarray(post[k]) * 1e6), 'derived'))
+        rows += self._catwoman_rows(q)
         for pl in planets:
             per, rho = self.values(f'P_{pl}'), self.values('rho')
             a = self.values(f'a_{pl}')
@@ -498,6 +501,31 @@ class fit(MapFit):
         if save and self.out_folder is not None:
             tab.write(os.path.join(self.out_folder, 'summary.ecsv'), overwrite=True)
         return tab
+
+    def _catwoman_rows(self, q):
+        """Derived rows of catwoman radii ``p1_<sfx>``, ``p2_<sfx>`` (Espinoza & Jones 2021):
+        the depth of each limb ``depth1/2 = p1^2/2, p2^2/2``, the total (area-equivalent)
+        depth ``depth = depth1 + depth2``, ``ddepth = depth2 - depth1`` (their Delta delta:
+        morning minus evening limb for phi = 90) in ppm, and ``dp = p1 - p2``."""
+        rows = []
+        post = self.posteriors['posterior_samples']
+        sfxs = sorted({k[3:] for k in list(post) + list(self.priors) if k[:3] in ('p1_', 'p2_')
+                       and re.fullmatch(r'p\d+', k.split('_')[1])})
+        for sfx in sfxs:
+            if f'p1_{sfx}' not in post and f'p2_{sfx}' not in post:
+                continue
+            p1, p2 = self.values(f'p1_{sfx}'), self.values(f'p2_{sfx}')
+            if p1 is None or p2 is None:
+                continue
+            n = max(np.size(p1), np.size(p2))
+            p1, p2 = np.broadcast_to(p1, (n,)), np.broadcast_to(p2, (n,))
+            d1, d2 = 0.5 * p1 ** 2 * 1e6, 0.5 * p2 ** 2 * 1e6
+            rows += [(f'depth_{sfx}_ppm', *q(d1 + d2), 'derived'),
+                     (f'depth1_{sfx}_ppm', *q(d1), 'derived'),
+                     (f'depth2_{sfx}_ppm', *q(d2), 'derived'),
+                     (f'ddepth_{sfx}_ppm', *q(d2 - d1), 'derived'),
+                     (f'dp_{sfx}', *q(p1 - p2), 'derived')]
+        return rows
 
     def _eccentricity(self, planet):
         """Eccentricity and omega (degrees) of a planet in any parametrisation, or

@@ -479,7 +479,7 @@ def test_fit_errors_before_the_folder_is_touched(tmp_path):
         ds.fit(sampler='blackjax-nss', dynesty_bound='multi')
     with pytest.raises(ValueError, match='Unknown sampler'):
         ds.fit(sampler='dynesty')
-    with pytest.raises(NotImplementedError, match='catwoman'):
+    with pytest.raises(osiris.MissingPriorError, match='phi_p1 is not used'):   # catwoman angle alone
         _load(priors=dict(_sampler_priors(), phi_p1=('uniform', [0., 90.])))
     with pytest.raises(ValueError, match='one TTV parametrisation'):
         _load(priors=dict(_sampler_priors(), dt_p1_V1_1=('normal', [0., 0.01]),

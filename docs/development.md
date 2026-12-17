@@ -9,7 +9,7 @@ pytest -m slow         # sampler runs (about 20 minutes)
 pytest -m ''           # everything
 ```
 
-Tests marked `reference` compare osiris with juliet, batman, radvel, celerite, george,
+Tests marked `reference` compare osiris with juliet, batman, catwoman, radvel, celerite, george,
 kelp and dynesty, and are skipped when those packages are not installed. The models
 agree with juliet's to 1e-7 of the flux (0.1 ppm for quadratic limb darkening), and the
 radial velocities with radvel's to 1e-8 m/s.

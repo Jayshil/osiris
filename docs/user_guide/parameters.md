@@ -28,6 +28,8 @@ is shared by them. Instrument parameters work the same way (`q1_TESS_GB`,
 | --- | --- | --- |
 | `p_p1` | radius ratio Rp/R* | |
 | `r1_p1`, `r2_p1` | instead of `b_p1`, `p_p1`: Espinoza (2018), with the `fit` options `pl`, `pu` | |
+| `p1_p1`, `p2_p1` | instead of `p_p1`: radii of the two semicircles of an asymmetric (catwoman) planet; `p2` takes the instrument suffix of `p1` | |
+| `phi_p1` | angle of the line between the semicircles (90: `p1` trailing/evening, `p2` leading/morning limb), in [-90, 90] | degrees |
 | `q1_TESS`, `q2_TESS` | limb darkening, Kipping (2013) (quadratic, square-root, logarithmic laws; `q1` alone: linear) | |
 | `u1_TESS`, `u2_TESS` | limb-darkening coefficients (every two-coefficient law; `u1` alone: linear) | |
 | `c1_TESS` ... `c4_TESS` | coefficients of the non-linear law | |
@@ -123,4 +125,4 @@ Instrument names cannot be any of the words used in parameter names: `p`, `P`, `
 `a`, `b`, `rho`, `inc`, `ecc`, `e`, `omega`, `w`, `sigma`, `q1`–`q4`, `u1`, `u2`,
 `c1`–`c4`, `fp`, `C1`, `C2`, `D1`, `D2`, `L`, `mflux`, `mdilution`, `GP`, `lc`, `rv`,
 `phaseoffset`, `dt`, `T`, `secosomega`, `sesinomega`, `esinomega`, `ecosomega`, `r1`,
-`r2`, `K`, `mu`, and the names of the phase-curve parameters.
+`r2`, `K`, `mu`, `phi`, and the names of the phase-curve parameters.

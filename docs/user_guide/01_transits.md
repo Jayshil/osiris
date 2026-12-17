@@ -40,6 +40,57 @@ The orbit's shape: `ecc` and `omega` with uniform priors are the simplest choice
 eccentricity and sample better for small eccentricities; `ecosomega` and `esinomega`
 with uniform priors imply a prior on `ecc` that rises linearly.
 
+## Asymmetric transits (catwoman)
+
+The morning and evening limbs of a planet can have different radii (Espinoza & Jones
+2021). As in juliet and [catwoman](https://github.com/KathrynJones1/catwoman) (Jones &
+Espinoza 2020), the planet is then two semicircles of radii `p1` and `p2`, joined along a
+line through its centre. Give `p1_` and `p2_` priors instead of `p_`:
+
+| name | meaning |
+| --- | --- |
+| `p1_p1`, `p2_p1` | radii of the two semicircles (Rp/R*); `p1_p1_TESS` for one instrument. `p2_` is looked up with the instrument suffix of `p1_` (as in juliet) |
+| `phi_p1` | angle of the line between the semicircles (degrees, -90 to 90). 90 (the suggested value, fixed): the line is perpendicular to the orbit, `p1` is the trailing (evening) limb and `p2` the leading (morning) limb |
+
+```python
+priors.update({'p1_p1': ('uniform', [0.05, 0.2]), 'p2_p1': ('uniform', [0.05, 0.2]),
+               'phi_p1': ('fixed', 90.)})
+```
+
+- `phi` is catwoman's angle, measured from the direction of motion on the sky and
+  corrected for the motion along the orbit as catwoman does. `(p1, p2, phi)` and `(p2,
+  p1, phi ± 180)` are the same planet; osiris refuses `phi` priors beyond [-90, 90] and
+  rejects draws outside it, which removes that ambiguity. With `phi` free, the radii
+  are no longer tied to a given limb: fix it unless you want to fit the projected spin
+  angle.
+- The time of transit is degenerate with the difference between the limbs: a planet with
+  a larger evening limb looks like a symmetric planet transiting a little later (Espinoza
+  & Jones 2021). Give `t0_p1` a prior from other transits (seconds) or fix it; with a
+  loose `t0` prior the limb depths are anticorrelated and their difference is not
+  measured (in the example, a 2100 ppm difference was absorbed by a 48 s shift of `t0`).
+  For the same reason, compare with a circular planet by the evidence (`lnZ`), which
+  includes the `t0` prior, not by the BIC, which does not
+  ([`examples/10_asymmetric_transit.py`](https://github.com/Jayshil/osiris/blob/main/examples/10_asymmetric_transit.py)).
+- As in juliet, draws with `b > 1 + min(p1, p2)` are rejected; `r1`/`r2` cannot be used
+  with `p1`/`p2`, nor `p_` for the same planet and instrument.
+- Every limb-darkening law, supersampling, TTVs, several planets, dilution, GPs, and
+  {doc}`phase curves <05_eclipses_phase_curves>` work as with circular planets. The
+  eclipse and the phase curves of such a planet use the circle of the same area,
+  `sqrt((p1² + p2²) / 2)`.
+- The summary adds Espinoza & Jones's quantities for each pair (in ppm): the depth of each
+  limb, `depth1_p1_ppm = p1²/2` and `depth2_p1_ppm = p2²/2`; the total transit depth
+  `depth_p1_ppm`, their sum (the depth of the circle of the same area); their difference
+  `ddepth_p1_ppm = depth2 - depth1` (Δδ, morning minus evening for `phi = 90`); and
+  `dp_p1 = p1 - p2`. The limb depths are strongly correlated: report them with the total,
+  or use the posterior samples.
+
+The flux is computed by integrating, over circles about the star's centre, the stellar
+intensity times the arc of each circle that the two semicircles cover (in closed form),
+with Gauss-Legendre quadrature between the radii where that arc changes form. It agrees
+with catwoman to 0.1 ppm for every law (catwoman with a fine integration step), and with
+the circular transit to 0.02 ppm when `p1 = p2`. It costs about ten times the quadratic
+circular transit (5 ms for the value and gradient of 2000 points on a laptop CPU).
+
 ## Limb-darkening laws
 
 `ld_laws='quadratic'` (the default) applies to every instrument. Other laws, per

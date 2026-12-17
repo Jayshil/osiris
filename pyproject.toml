@@ -36,12 +36,13 @@ docs = [
     "sphinx-design",
     "corner",
 ]
-# reference packages of the tests (juliet, batman, radvel, celerite, george, dynesty)
+# reference packages of the tests (juliet, batman, catwoman, radvel, celerite, george, dynesty)
 test = [
     "pytest",
     "corner",
     "juliet",
     "batman-package",
+    "catwoman>=1.1.0",   # earlier versions are biased (juliet's warning, Holmberg+2026)
     "radvel",
     "celerite",
     "george",
@@ -59,6 +60,6 @@ where = ["src"]
 testpaths = ["tests"]
 addopts = "-m 'not slow'"
 markers = [
-    "reference: compares with another package (juliet, batman, radvel, celerite, george, starry, dynesty); skipped when it is missing",
+    "reference: compares with another package (juliet, batman, catwoman, radvel, celerite, george, starry, dynesty); skipped when it is missing",
     "slow: sampler runs and long comparisons (run with -m slow, or -m '' for everything)",
 ]

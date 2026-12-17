@@ -12,7 +12,8 @@ import jax.numpy as jnp
 from jaxoplanet.core.kepler import kepler
 
 __all__ = ['G', 'conjunction_phase', 't_periastron', 't_secondary_from_t0',
-           't0_from_t_secondary', 'sky_separation', 'sky_position', 'a_from_rho', 'reverse_bp',
+           't0_from_t_secondary', 'sky_separation', 'sky_position', 'catwoman_position', 'a_from_rho',
+           'reverse_bp',
            'rv_keplerian', 'light_travel_times']
 
 G = 6.67408e-11          # juliet's value (m^3 kg^-1 s^-2)
@@ -86,6 +87,14 @@ def sky_position(t, t0, per, a, cosi, ecc, w_rad):
     deg``; ``sqrt(X^2 + Y^2)`` is batman's separation (:func:`sky_separation`), with the
     same Kepler solution and circular branch. The orbit normal is ``(0, sin i, cos i)``.
     """
+    r, s_wf, c_wf = _orbit_angles(t, t0, per, a, ecc, w_rad)
+    sini = _safe_sqrt(1. - cosi ** 2)
+    return -r * c_wf, -r * s_wf * cosi, r * s_wf * sini
+
+
+def _orbit_angles(t, t0, per, a, ecc, w_rad):
+    """``(r, sin(w + f), cos(w + f))`` at times ``t`` (batman's Kepler solution and
+    circular branch)."""
     tp = t_periastron(t0, per, ecc, w_rad)
     M = 2. * jnp.pi / per * (t - tp)
     sinf, cosf = kepler(M, ecc)
@@ -96,10 +105,22 @@ def sky_position(t, t0, per, a, cosi, ecc, w_rad):
     cosf = jnp.where(circ, jnp.cos(fc), cosf)
     r = a * (1. - ecc ** 2) / (1. + ecc * cosf)
     sw, cw = jnp.sin(w_rad), jnp.cos(w_rad)
-    s_wf = sinf * cw + cosf * sw
-    c_wf = cosf * cw - sinf * sw
+    return r, sinf * cw + cosf * sw, cosf * cw - sinf * sw
+
+
+def catwoman_position(t, t0, per, a, cosi, ecc, w_rad):
+    """Planet position and limb-line rotation of catwoman (``_rsky.c``) at times ``t``.
+
+    Returns ``(X, Y, front, psi)``: the sky position of :func:`sky_position`, True where
+    the planet is in front of the star, and catwoman's correction of ``phi`` for the
+    orbital motion, ``psi = atan(-cos i / tan(w + f))`` (radians).
+    """
+    r, s_wf, c_wf = _orbit_angles(t, t0, per, a, ecc, w_rad)
     sini = _safe_sqrt(1. - cosi ** 2)
-    return -r * c_wf, -r * s_wf * cosi, r * s_wf * sini
+    ok = jnp.abs(s_wf) > 1e-12
+    psi = jnp.arctan(jnp.where(ok, -c_wf * cosi / jnp.where(ok, s_wf, 1.), 0.))
+    X, Y, Z = -r * c_wf, -r * s_wf * cosi, r * s_wf * sini
+    return X, Y, Z > 0., psi
 
 
 def a_from_rho(rho, per):

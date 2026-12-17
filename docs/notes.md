@@ -1126,3 +1126,93 @@ model is evaluated on a fixed phase grid" for all of them: corrected.
   `test_hu_profile_against_scipy` also at eps 1e-5, 4.4e-5, 2.2e-4 (5e-5 in P).
   `_hu_reference` now uses `_hu_reference_profile` (a callable, mirror for eps < 0,
   exact at eps = 0).
+
+### 3.15 Asymmetric (catwoman) transits (2026-12-17)
+
+The user asked for catwoman's asymmetric transits (Jones & Espinoza 2020; Espinoza & Jones
+2021), from a plan. Decisions, from the user:
+
+1. Asymmetric transits also with eclipses and phase curves; the eclipse need not be
+   asymmetric. Taken here: the eclipse and phase curves use the circle of the same area,
+   `sqrt((p1^2 + p2^2)/2)` (juliet has no catwoman eclipses).
+2. `phi` per planet only (as juliet).
+3. Summary rows: the area-equivalent depth, `p1 - p2` and Espinoza & Jones's depth
+   difference (below).
+4. `MissingPriorError` suggests `phi_p<n>` fixed at 90.
+
+**catwoman, as read and measured (1.1.0, `c_src/common.h`, `_rsky.c`).** The planet is two
+half-disks of radii `rp`, `rp2` on either side of a line through its centre at `phi +
+psi`, `psi = atan(-cos i / tan(w + f))`; the flux is batman's annulus integration with an
+11-case semicircle-circle overlap area. At `phi = 90`, `rp` is the trailing limb (the
+larger `rp`, the later the last contact); Espinoza & Jones (footnote 1): leading =
+morning, trailing = evening. `(rp, rp2, phi)` equals `(rp2, rp, phi -+ 180)`. With
+`fac=5e-4` catwoman matches batman to 0.007 ppm for equal radii; with its default
+`max_err = 1` ppm, 1 ppm. juliet (2.2.10) computes `fac` once at its initial radii (0.1,
+0.1), so its catwoman models are good to about 1 ppm.
+
+**catwoman edge case found:** for b > 0 and `phi != 90` it is off by ~500-760 ppm within
+|X| < 7e-8 R* of the conjunction (|t - t0| < 4e-9 d here), i.e. at a data point exactly at
+`t0`. A brute-force pixel area (uniform star) agrees with osiris there and with both
+elsewhere. Not reported upstream yet (a question for the user). The reference tests keep
+their times off `t0`.
+
+**Model** (`planet.catwoman_flux`, `orbit.catwoman_position`). For each circle of radius
+`r` about the star's centre, the covered angle is the overlap of the arc inside each
+planet disk (half-width `arccos((r^2 + d^2 - R^2)/(2 r d))`) with the arc inside its
+half-plane (half-width `arccos(s/r)`, `s` the signed distance of the line), in closed form
+(wrapped intervals); `deficit = int I(r) r angle(r) dr / int I dA`. The integral is split
+at the radii where the angle changes form (|d - R|, d + R for both radii, |s|, the four
+ends of the diameter), restricted to [max(0, d - pmax), min(1, d + pmax)], each piece with
+16 Gauss-Legendre nodes clustered at its ends. Every batman law through `intensity`.
+
+- Convergence (128 nodes as reference, 7 laws x 5 geometries): 8 nodes 0.3 ppm, 12 nodes
+  0.03, 16 nodes 0.008 (exponential law 0.1: singular at the limb). With [0, 1] as the
+  outer breakpoints instead, 12 nodes looked better on two geometries but the support
+  intervals were wasted; the restricted split is used.
+- Against catwoman (`fac=5e-4`), 6 laws x 6 geometries (phi -90 ... 90, b 0 ... 0.9,
+  e = 0.3, w = 40 and 200): < 0.1 ppm (0.05 for power-2 at 24 nodes: catwoman's step); exponential only
+  with the planet on the disk (catwoman stops that integral short of the limb, as batman).
+- Equal radii against `transit_flux`: 0.006 ppm (quadratic), < 0.02 ppm every law.
+- Uniform star against a scipy chord integral of the area (40 random configurations):
+  < 1e-8.
+- Cost: 5.3 ms for value + gradient of 2000 points (CPU), against 0.4 ms for the
+  quadratic `transit_flux` and 0.7 ms for power-2 (16 nodes; 12 nodes 4.7 ms, 8 nodes
+  3.2 ms). Gradients finite at a centred planet, contacts, `phi = +-90`.
+
+**Front end.** `p1_p<n>[_inst]`, `p2_p<n>` with the suffix of `p1` (juliet), `phi_p<n>`
+(suggested fixed 90), `b_p<n>`. Problems listed in `MissingPriorError`: `p_` and `p1_` for
+one planet and dataset, `r1`/`r2` with `p1`/`p2` (juliet has none either), a planet map
+with catwoman radii, an unused `phi_`, a fixed `phi` beyond +-90 or a uniform prior
+reaching beyond. Draws with `|phi| > 90`, a negative radius, or `b > 1 + min(p1, p2)`
+(juliet's rule) are rejected. `geometry` gives `p` (same-area radius), `p1`, `p2`, `phi`;
+`phi` is a reserved word. Batching: the `catwoman` flag is part of `config`, so of the
+structure key.
+
+**Summary rows** (`fit._catwoman_rows`, per `p1`/`p2` suffix, when either is fitted):
+`depth1_ = p1^2/2`, `depth2_ = p2^2/2` (ppm; Espinoza & Jones Sec. IV.1, the depth of each
+limb), `depth_ = depth1 + depth2` (the total, area-equivalent depth), `ddepth_ = depth2 -
+depth1` (their Delta delta = delta_2 - delta_1: morning minus evening for phi = 90), and
+`dp_ = p1 - p2`. The limb depths themselves were not asked for; added because the paper
+recommends reporting them (with the total).
+
+**Tests** (`tests/test_catwoman.py`, 22 tests, 45 s): equal radii for every law, the
+uniform-star area, the swap symmetry, the trailing limb at phi = 90, no transit behind the
+star, gradients (finite differences 1e-5), catwoman for every law (reference), the prior
+rules and errors, the model through `load` (two instruments, a shared `p1_p1_A_B`,
+supersampling) against the flux function to 1e-12, juliet's rejections, the eclipse and
+Cowan & Agol phase curve identical to the same-area circle outside the transits, juliet's
+catwoman models (reference: 30 prior draws, two instruments, one supersampled; model <
+1e-5 against juliet, < 1e-7 against catwoman with a fine step at juliet's parameters, lnL
+within the model-difference bound), and a short fit (recovery, the summary rows, reload,
+`orbit`, `evaluate`, plots). `catwoman>=1.1.0` added to the `test` extra and installed in
+the `osiris` env (it was only in the base Anaconda).
+
+**Example** (`examples/10_asymmetric_transit.py`, 3.5 min): a JWST-like white light (30 s,
+200 ppm) of a planet with p1 = 0.150 (evening), p2 = 0.135 (Delta delta = -2137 ppm).
+With `t0` normal(truth, 0.001 d) the asymmetry went into `t0` (+48 +- 20 s) and Delta
+delta came out -60 +- 920 ppm (limb depths correlated -0.99): Espinoza & Jones's
+degeneracy between the time of transit and the limbs, not a model error. With `t0` known
+to 5 s: p1 0.1497 +- 0.0008, p2 0.1351 +- 0.0009, Delta delta -2086 +- 228 ppm, correlation -0.83. The BIC
+then prefers the circle (by 9.4: at its maximum likelihood the circle still moves `t0`,
+the BIC ignores the prior), the importance-sampling lnZ the semicircles (by 37.7). The
+guide says to fix or constrain `t0` and to compare by lnZ.

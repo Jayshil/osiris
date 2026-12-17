@@ -45,7 +45,7 @@ _RESERVED = {'p', 'P', 't0', 'a', 'b', 'rho', 'inc', 'ecc', 'e', 'omega', 'w', '
              'secosomega', 'sesinomega', 'esinomega', 'ecosomega', 'r1', 'r2', 'K', 'mu',
              'aglambert', 'singlescat', 'g', 'agkelp', 'w0', 'wp', 'x1', 'x2', 'x1prime', 'x2prime',
              'cml11', 'hotspotoff', 'wdrag', 'alpha', 'fprime', 'abond', 'epsilon', 'fgreen', 'tcond',
-             'kappa', 'refl0', 'refl1', 'xi1', 'xi2', 'teff'}
+             'kappa', 'refl0', 'refl1', 'xi1', 'xi2', 'teff', 'phi'}
 
 
 def check_name(name):
@@ -403,7 +403,7 @@ def model_report(priors, names):
     rep = {}
     for ds in names:
         ld = any(covers(priors, c, ds) for c in ('q1', 'u1', 'c1'))
-        rp = _global_or_covers(priors, 'p', ds)
+        rp = any(_global_or_covers(priors, k, ds) for k in ('p', 'p1', 'p2'))
         emap = _global_or_covers(priors, 'pix0', ds) or _global_or_covers(priors, 'fmap', ds)
         physical = any(_global_or_covers(priors, c, ds) for c in _PC_KEYS)
         fp = _global_or_covers(priors, 'fp', ds) or emap or physical
