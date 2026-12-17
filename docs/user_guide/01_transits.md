@@ -42,6 +42,9 @@ with uniform priors imply a prior on `ecc` that rises linearly.
 
 ## Asymmetric transits (catwoman)
 
+Tutorial: {doc}`/tutorials/11_asymmetric_transits`. Script:
+[`examples/10_asymmetric_transit.py`](https://github.com/Jayshil/osiris/blob/main/examples/10_asymmetric_transit.py).
+
 The morning and evening limbs of a planet can have different radii (Espinoza & Jones
 2021). As in juliet and [catwoman](https://github.com/KathrynJones1/catwoman) (Jones &
 Espinoza 2020), the planet is then two semicircles of radii `p1` and `p2`, joined along a

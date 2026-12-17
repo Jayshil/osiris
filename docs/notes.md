@@ -1216,3 +1216,13 @@ to 5 s: p1 0.1497 +- 0.0008, p2 0.1351 +- 0.0009, Delta delta -2086 +- 228 ppm, 
 then prefers the circle (by 9.4: at its maximum likelihood the circle still moves `t0`,
 the BIC ignores the prior), the importance-sampling lnZ the semicircles (by 37.7). The
 guide says to fix or constrain `t0` and to compare by lnZ.
+
+**Tutorial** `docs/tutorials/11_asymmetric_transits.ipynb` (asked next; 13 min, mostly the
+4 x 1000 fit with `target_accept=0.95`, which still had 1 divergence at b = 0.24 in 4000
+draws, R-hat 1.005, ESS > 900; with 2 x 1000 and the default 0.9: 2 divergences, ESS 369
+for b). The model (a drawing of the semicircles), Espinoza & Jones's limb depths and their
+definitions, the difference from the same-area circle (up to 800 ppm, brighter at ingress,
+fainter at egress, nearly antisymmetric), the fit (Delta delta -2102 +- 232 ppm against
+-2137), the correlated limb depths (-0.83), the t0 degeneracy (with t0 to 86 s: -60 +- 937
+ppm, t0 +48 s), circle against semicircles (lnZ +37.8 for the semicircles, BIC -9.4), and
+how to combine with phase curves.

@@ -24,6 +24,7 @@ The run times are for a laptop CPU (Apple M-series). Each notebook saves its fit
 | {doc}`08_model_comparison` | NUTS and nested sampling, the evidence by two methods, BIC | 30 s |
 | {doc}`09_ttvs_and_functions` | transit-timing variations, an extra likelihood term, an RV function | 2 min |
 | {doc}`10_many_fits` | a transmission spectrum with `osiris.fit_many` | 1 min |
+| {doc}`11_asymmetric_transits` | morning and evening limbs (catwoman): limb depths, the time of transit, against a circular planet | 13 min |
 
 ```{toctree}
 :hidden:
@@ -39,4 +40,5 @@ The run times are for a laptop CPU (Apple M-series). Each notebook saves its fit
 08_model_comparison
 09_ttvs_and_functions
 10_many_fits
+11_asymmetric_transits
 ```
