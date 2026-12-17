@@ -51,7 +51,7 @@ __all__ = ['phase_angle', 'lambertian', 'lambert_phase_function', 'homogeneous_r
            'inhomogeneous_reflection', 'inhomogeneous_sobolev', 'g_from_ag', 'integral_phase',
            'band_planck_table', 'band_planck', 'kelp_thermal_grid', 'periodic_interp',
            'hu_reflection_phase', 'hu_phase_integral', 'hu_profile', 'hu_boundaries',
-           'hu_thermal_grid', 'PHASE_GRID', 'H_PLANCK', 'C_LIGHT', 'K_BOLTZMANN']
+           'hu_thermal', 'hu_thermal_grid', 'PHASE_GRID', 'H_PLANCK', 'C_LIGHT', 'K_BOLTZMANN']
 
 H_PLANCK = 6.62607015e-34     # J s (exact, SI 2019)
 C_LIGHT = 299792458.0         # m / s
@@ -444,9 +444,12 @@ def hu_phase_integral(xi1, xi2, nodes=12):
 
 
 # Cowan & Agol (2011) rotating photosphere: dP/dxi = (max(cos xi, 0) - P^4) / eps
-_HU_LOGEPS = np.linspace(-3., 4., 281)            # log10 |eps| of the table
+_HU_LOGEPS = np.linspace(-5., 4., 361)            # log10 |eps| of the table
+_HU_EMIN, _HU_EMAX = 10. ** _HU_LOGEPS[0], 10. ** _HU_LOGEPS[-1]
 _HU_NXI = 1024                                     # longitudes of the table, from -pi
 _HU_SUB = 32                                       # integration steps per longitude
+_HU_NLON = 32                                      # thermal: longitude nodes on each side of the terminator
+_HU_NLAT = 12                                      # thermal: latitude nodes
 
 
 @functools.lru_cache(maxsize=1)
@@ -501,13 +504,13 @@ def hu_profile(eps):
     """Thermal phase function ``P(xi)`` of the Cowan & Agol (2011) rotating photosphere
     (Hu et al. 2015 Eq. 6) on the longitudes ``-pi + 2 pi j / 1024``, for the heat
     redistribution efficiency ``eps`` (any sign: ``eps < 0`` is the mirror image). Cubic
-    interpolation in ``log10 |eps|`` of a table from 1e-3 to 1e4; below, linear in
-    ``|eps|`` towards local equilibrium ``max(cos xi, 0)^1/4``; above, linear in ``1/|eps|``
-    towards the uniform ``pi^-1/4``."""
+    interpolation in ``log10 |eps|`` of a table from 1e-5 to 1e4; below, linear in
+    ``|eps|`` towards local equilibrium ``max(cos xi, 0)^1/4`` (within 4e-5 of the peak
+    flux there); above, linear in ``1/|eps|`` towards the uniform ``pi^-1/4``."""
     tab = jnp.asarray(_hu_table())
     ne = tab.shape[0]
     e = jnp.abs(eps)
-    le = jnp.log10(jnp.clip(e, 1e-3, 1e4))
+    le = jnp.log10(jnp.clip(e, _HU_EMIN, _HU_EMAX))
     s = (le - _HU_LOGEPS[0]) / (_HU_LOGEPS[1] - _HU_LOGEPS[0])
     k = jnp.clip(jnp.floor(s), 0, ne - 2).astype(int)
     t = s - k
@@ -520,24 +523,34 @@ def hu_profile(eps):
          + (-2. * t3 + 3. * t2) * rows[2] + (t3 - t2) * m2)
     xi = -np.pi + 2. * np.pi * np.arange(_HU_NXI) / _HU_NXI
     peq = jnp.asarray(np.maximum(np.cos(xi), 0.) ** 0.25)
-    P = jnp.where(e < 1e-3, peq + (e / 1e-3) * (tab[0] - peq), P)
-    P = jnp.where(e > 1e4, np.pi ** -0.25 + (1e4 / jnp.where(e > 1e4, e, 1e4)) * (tab[-1] - np.pi ** -0.25), P)
+    P = jnp.where(e < _HU_EMIN, peq + (e / _HU_EMIN) * (tab[0] - peq), P)
+    P = jnp.where(e > _HU_EMAX, np.pi ** -0.25 + (_HU_EMAX / jnp.where(e > _HU_EMAX, e, _HU_EMAX))
+                  * (tab[-1] - np.pi ** -0.25), P)
     # eps < 0: P(xi) -> P(-xi), i.e. index j -> (-j) mod n
     return jnp.where(eps < 0, jnp.roll(P[::-1], 1), P)
 
 
 def _profile_at(P, xi):
-    """Periodic Catmull-Rom interpolation of a profile on the longitudes of
-    :func:`hu_profile` at ``xi``."""
+    """A profile on the longitudes of :func:`hu_profile` at ``xi``: cubic Hermite
+    interpolation of ``P^4``, with central differences except at the terminators
+    (``xi = +-pi/2``, nodes of the grid), where the derivative is one-sided. The profile
+    is not smooth there: at ``eps -> 0``, ``P^4 = max(cos xi, 0)`` has a kink there, which
+    this interpolates to ``h^2``, while ``P`` falls to 0 as ``distance^1/4``."""
     n = P.shape[-1]
     h = 2. * np.pi / n
     s = jnp.mod(xi + np.pi, 2. * np.pi) / h
     i = jnp.clip(jnp.floor(s), 0, n - 1).astype(int)
     t = s - i
-    p0, p1, p2, p3 = (P[(i + d) % n] for d in (-1, 0, 1, 2))
+    q0, q1, q2, q3 = (P[(i + d) % n] ** 4 for d in (-1, 0, 1, 2))
+    k1 = (i == n // 4) | (i == 3 * n // 4)                   # node i on a terminator
+    k2 = (i + 1 == n // 4) | (i + 1 == 3 * n // 4)           # node i + 1 on a terminator
+    m1 = jnp.where(k1, 0.5 * (-3. * q1 + 4. * q2 - q3), 0.5 * (q2 - q0))
+    m2 = jnp.where(k2, 0.5 * (q0 - 4. * q1 + 3. * q2), 0.5 * (q3 - q1))
     t2, t3 = t * t, t * t * t
-    return 0.5 * (2. * p1 + (p2 - p0) * t + (2. * p0 - 5. * p1 + 4. * p2 - p3) * t2
-                  + (3. * p1 - p0 - 3. * p2 + p3) * t3)
+    Q = ((2. * t3 - 3. * t2 + 1.) * q1 + (t3 - 2. * t2 + t) * m1
+         + (-2. * t3 + 3. * t2) * q2 + (t3 - t2) * m2)
+    ok = Q > 0.
+    return jnp.where(ok, jnp.where(ok, Q, 1.) ** 0.25, 0.)
 
 
 def hu_boundaries(P, T0, tcond):
@@ -564,14 +577,42 @@ def hu_boundaries(P, T0, tcond):
     return jnp.where(none, 0., xi1), jnp.where(none, 0., xi2)
 
 
-def hu_thermal_grid(P, abond, fgreen, teff, a, p, table):
-    """Thermal flux of Hu et al. (2015) Eqs. (4), (5), (7) on :data:`PHASE_GRID`:
-    ``T = f T_s a^-1/2 (1 - A_B)^1/4 cos^1/4(lat) P(xi)`` with ``xi = phi - alpha`` (``P``:
-    the profile of :func:`hu_profile`), integrated over the visible hemisphere."""
-    u, wu, lat, wlat = _hemisphere_nodes()
-    xi = jnp.asarray(u)[None, :] - jnp.asarray(PHASE_GRID)[:, None]
-    Pxi = _profile_at(P, xi)
+def _hu_lon_nodes(alpha, n=_HU_NLON):
+    """Gauss-Legendre nodes and weights (``cos u`` included) in observer longitude ``u``
+    over the visible hemisphere at phase angles ``alpha`` (NumPy), shape ``(len(alpha),
+    2 n)``. A terminator of the profile, ``xi = u - alpha = +-pi/2``, is inside the
+    visible hemisphere at ``c = (alpha mod pi) - pi/2``; the profile is not smooth there
+    (at small ``eps`` it falls to 0 as ``distance^1/4``, with boundary layers next to it):
+    the integral is split at ``c``, and on each side ``u = c -+ L t^2`` puts more nodes
+    near it."""
+    alpha = np.asarray(alpha, dtype=float)
+    x, w = np.polynomial.legendre.leggauss(n)
+    t, wt = 0.5 * (x + 1.), 0.5 * w
+    c = (np.mod(alpha, np.pi) - 0.5 * np.pi)[:, None]
+    L1, L2 = c + 0.5 * np.pi, 0.5 * np.pi - c
+    u = np.concatenate([c - L1 * t ** 2, c + L2 * t ** 2], axis=1)
+    wu = np.concatenate([2. * L1 * t * wt, 2. * L2 * t * wt], axis=1) * np.cos(u)
+    return u, wu
+
+
+def hu_thermal(alpha, P, abond, fgreen, teff, a, p, table):
+    """Thermal flux of Hu et al. (2015) Eqs. (4), (5), (7) at the phase angles ``alpha``
+    (NumPy: constants of the model): ``T = f T_s a^-1/2 (1 - A_B)^1/4 cos^1/4(lat) P(xi)``
+    with ``xi = phi - alpha`` (``P``: the profile of :func:`hu_profile`), integrated over
+    the visible hemisphere (split at the terminator, :func:`_hu_lon_nodes`; Gauss-Legendre
+    in latitude)."""
+    x, w = np.polynomial.legendre.leggauss(_HU_NLAT)
+    lat = 0.5 * np.pi * x
+    wlat = 0.5 * np.pi * w * np.cos(lat) ** 2
+    u, wu = _hu_lon_nodes(alpha)
+    Pxi = _profile_at(P, jnp.asarray(u - np.asarray(alpha, dtype=float)[:, None]))
     T0 = fgreen * teff / jnp.sqrt(a) * (1. - abond) ** 0.25
     T = T0 * Pxi[..., None] * jnp.asarray(np.cos(lat) ** 0.25)
-    integral = jnp.einsum('gul,u,l->g', band_planck(table, T), jnp.asarray(wu), jnp.asarray(wlat))
+    integral = jnp.einsum('gul,gu,l->g', band_planck(table, T), jnp.asarray(wu), jnp.asarray(wlat))
     return p ** 2 * integral / (jnp.pi * band_planck(table, teff))
+
+
+def hu_thermal_grid(P, abond, fgreen, teff, a, p, table):
+    """:func:`hu_thermal` on :data:`PHASE_GRID`, from which the flux at the data is
+    interpolated (:func:`periodic_interp`)."""
+    return hu_thermal(PHASE_GRID, P, abond, fgreen, teff, a, p, table)

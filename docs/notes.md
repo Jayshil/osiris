@@ -922,13 +922,13 @@ Code:
     < 1e-7. About 1 ms per value + gradient.
   - Hu et al.: `hu_profile(eps)` (the periodic solution of dP/dxi =
     (max(cos xi, 0) - P^4)/eps) interpolated from a table over log10 eps in
-    [-3, 4] (281 rows x 1024 longitudes; implicit trapezoid + Newton on the
+    [-3, 4] (281 rows x 1024 longitudes; [-5, 4] since 3.14; implicit trapezoid + Newton on the
     periodicity, built once in 0.9 s under `ensure_compile_time_eval`), with
     the limits blended in (< 1e-3: max(cos, 0)^1/4, > 1e4: pi^-1/4) and the
     mirror for eps < 0. Within 5e-6 of scipy Radau. `hu_reflection_phase` (Eq.
     A.1-A.8, closed form), `hu_phase_integral` (q' by Gauss-Legendre between
     kinks; 3/2 for an empty band), `hu_boundaries` (the dayside crossings of
-    `T0 P(xi) = tcond`), `hu_thermal_grid`.
+    `T0 P(xi) = tcond`), `hu_thermal_grid` (its integral redone in 3.14).
   - Hu et al. equations used: Eq. 3 (reflection), 4-7 (thermal), 10-11 and
     A.9-A.10 (`r0 = A_B / (1 + 2/3 kappa q')`, `r1 = kappa r0`, so the Bond
     albedo stays the parameter). **My reading, to confirm with the user:** the
@@ -1076,3 +1076,53 @@ tutorials.
   line (as a terminal shows it).
 - `docs/_static/custom.css`: wide notebook tables (astropy `summary()`, `noise()`)
   scroll sideways with a scroll bar, compact and striped; text outputs scroll too.
+
+### 3.14 Phase grid of the thermal models; Hu et al. thermal integral (2026-12-17)
+
+The user asked whether osiris has juliet's kelp interpolation knots. It does not: the
+kelp and Hu thermal models are computed on `PHASE_GRID` (512 phases over the orbit) and
+interpolated to the data (`periodic_interp`); the reflection models (kelp homogeneous,
+inhomogeneous, Hu reflection) are computed at every data phase. `juliet.md` said "the
+model is evaluated on a fixed phase grid" for all of them: corrected.
+
+- Grid vs direct evaluation, kelp thermal: <= 3e-10 of the peak in the optical, 2e-7
+  at 4.5 um (150 random parameter sets per band: offset +-80 deg, omega_drag 0.1-50,
+  alpha 0.05-2, c11 0-0.6, teff 3500-10000 K).
+- The same check on the Hu thermal model found a bug in the integral itself, not the
+  grid: 32 fixed longitude nodes are not enough where the profile has a terminator
+  edge (`P -> max(cos xi, 0)^1/4` at small eps: distance^1/4, plus boundary layers
+  next to it), which moves across the nodes with the phase. Against an accurate
+  reference: up to 8e-3 of the peak at 4.5 um and 1e-2 at 15 um for eps <~ 0.01 (80
+  and 156 ppm on a 1% peak), 1e-3 at eps = 0.03; optical < 7e-4.
+- Fix (`hu_thermal`, `hu_thermal_grid` now calls it on `PHASE_GRID`): the longitude
+  integral is split at the visible terminator `c = (alpha mod pi) - pi/2`, with
+  `u = c -+ L t^2` on each side (32 Gauss-Legendre nodes per side; t^2 beat t, t^3,
+  t^4 over the eps range: t^4 lost at eps 0.1-1), and 12 latitude nodes (4e-7; 20
+  gave 2e-8). `_profile_at` interpolates `P^4` (cubic Hermite, one-sided derivatives
+  at the terminator nodes, which are grid nodes) instead of `P`: at eps = 0 the
+  interpolated `P` was off by 2e-4 of the peak at 15 um. Now, against scipy's
+  profile and quadrature: <= 4e-5 of the peak for |eps| >= 3e-3 (both signs, optical
+  to 15 um; 1e-5 in the optical) and 5e-7 at eps = 0; grid vs direct < 1e-6. Cost: 3.2 ms per value
+  + gradient (2000 phases), was 1.8 ms.
+- Below |eps| = 1e-3 `hu_profile` blended linearly between the eps = 1e-3 row of the
+  table and `max(cos, 0)^1/4`, which is not the solution there: the dusk-terminator
+  value goes as eps^1/7, the nightside as eps^1/3, the layers' width as eps^4/7, so the
+  gas past the dusk terminator was too cold (P off by 0.18 at eps = 1e-4; nightside 4.7x
+  too cold). Flux too low before the eclipse: up to 5e-3 of the peak at 15 um around
+  eps = 3e-4 (54 ppm on a 1.2% peak), 3e-4 at 4.5 um, < 2e-6 in the optical.
+  (Asked next: fixed.) The table now starts at 1e-5 (`_HU_LOGEPS` -5 to 4, 361 rows;
+  built in 1.1 s, was 0.9 s); the linear blend is kept below 1e-5 (within 4e-5 of the
+  peak at 15 um there; a blend in eps^1/3 was no better). Rows below 1e-3 are within
+  4e-5 of scipy in P (second order in the step: 64 steps per longitude give 1e-5, 128
+  give 2e-6, at 2 and 4 s, with the same flux), at the terminators. Flux for 1e-5 <=
+  |eps| < 1e-3: <= 2e-4 of the peak at 15 um, 4e-5 at 4.5 um, from the 1024-longitude
+  grid of the profile, which does not resolve the thinnest layers (0.35 deg at eps =
+  1e-4).
+- Test: `test_hu_thermal_against_quadrature` (4-5 um and 0.6-1 um; eps 0, 0.01,
+  0.3, -1; 7 phases): the fit's model against scipy `quad` split at the terminator
+  of scipy's profile (< 1e-5 of the peak; the new code 1.7e-6, the old 1.8e-3), and
+  grid vs `hu_thermal` at the phases (< 1e-6); 13-17 um at eps 3e-4 and -3e-5 (< 3e-4
+  of the peak: 3e-5 and 1.6e-4; the old blend 4.5e-3 and 4.1e-4).
+  `test_hu_profile_against_scipy` also at eps 1e-5, 4.4e-5, 2.2e-4 (5e-5 in P).
+  `_hu_reference` now uses `_hu_reference_profile` (a callable, mirror for eps < 0,
+  exact at eps = 0).

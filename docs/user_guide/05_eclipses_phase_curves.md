@@ -92,6 +92,15 @@ and kelp homogeneous reflection to 1e-8 of the flux in the tests):
   (kelp: over the observed phases, so the model depended on the sampling).
 - the thermal integral is Gauss-Legendre over the visible hemisphere, exact to
   1e-7; juliet's default 75 x 5 kelp grid is off by about 1e-3 of the peak.
+  For Hu et al. the integral is split at the terminator, where the temperature
+  falls sharply at small `epsilon`: within 4e-5 of the peak for
+  `|epsilon| >= 3e-3`, and below 1e-6 at `epsilon = 0`. Between, the
+  temperature changes over less than a degree of longitude at the terminators:
+  within 2e-4 of the peak at 15 um, 4e-5 at 4.5 um, 1e-6 in the optical.
+- the thermal models are computed at 512 phases over the orbit and
+  interpolated to the data's phases (no interpolation knots to choose); the
+  interpolation adds less than 1e-6 of the peak. The reflection models are
+  computed at every phase of the data.
 - kelp counts the band twice at exactly full phase (a jump); osiris does not.
   Near the transit osiris avoids kelp's cancellation (1e-9 of the peak).
 - the Hu et al. reflection boundaries come from `T0 P(xi)`, without the

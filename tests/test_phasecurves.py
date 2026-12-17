@@ -186,27 +186,40 @@ def test_kelp_thermal_quadrature_converged():
     assert 0. < pc.PHASE_GRID[np.argmax(F)] < np.radians(40.)
 
 
-def _hu_reference(eps, xi):
-    """Periodic solution of dP/dxi = (max(cos xi, 0) - P^4) / eps with scipy (Radau)."""
+def _hu_reference_profile(eps):
+    """Periodic solution of dP/dxi = (max(cos xi, 0) - P^4) / eps with scipy (Radau), as a
+    function of xi (any xi; eps < 0: the mirror image; eps = 0: max(cos xi, 0)^1/4)."""
     from scipy.integrate import solve_ivp
     from scipy.optimize import brentq
 
+    if eps == 0:
+        return lambda xi: np.maximum(np.cos(xi), 0.) ** 0.25
+    e = abs(eps)
+
     def run(P0):
-        return solve_ivp(lambda x, P: (max(np.cos(x), 0.) - P ** 4) / eps, (-np.pi, np.pi), [P0],
+        return solve_ivp(lambda x, P: (max(np.cos(x), 0.) - P ** 4) / e, (-np.pi, np.pi), [P0],
                          method='Radau', rtol=1e-12, atol=1e-14, dense_output=True)
 
     P0 = brentq(lambda q: run(q).y[0, -1] - q, 1e-6, 1.5, xtol=1e-15)
-    return run(P0).sol(xi)[0]
+    sol = run(P0).sol
+    return lambda xi: sol(np.mod(np.sign(eps) * np.asarray(xi) + np.pi, 2. * np.pi) - np.pi)[0]
+
+
+def _hu_reference(eps, xi):
+    return _hu_reference_profile(eps)(xi)
 
 
 def test_hu_profile_against_scipy():
     pytest.importorskip('scipy')
     xi = -np.pi + 2. * np.pi * np.arange(1024) / 1024
-    for e in (1e-3, 0.0123, 0.3, 1., 7.7, 100., 5e3, 10 ** -1.0125):
+    # below 1e-3 the boundary layers at the terminators are thin: 32 steps per longitude
+    # give 4e-5 there (second order; 1e-5 of the peak flux in the infrared at most)
+    for e in (1e-5, 4.4e-5, 2.2e-4, 1e-3, 0.0123, 0.3, 1., 7.7, 100., 5e3, 10 ** -1.0125):
+        tol = 5e-5 if e < 1e-3 else 5e-6
         ref = _hu_reference(e, xi)
-        assert np.max(np.abs(np.asarray(pc.hu_profile(jnp.asarray(e))) - ref)) < 5e-6, e
+        assert np.max(np.abs(np.asarray(pc.hu_profile(jnp.asarray(e))) - ref)) < tol, e
         mirror = ref[(-np.arange(1024)) % 1024]
-        assert np.max(np.abs(np.asarray(pc.hu_profile(jnp.asarray(-e))) - mirror)) < 5e-6, e
+        assert np.max(np.abs(np.asarray(pc.hu_profile(jnp.asarray(-e))) - mirror)) < tol, e
     # eps > 0: the photosphere moves east, the hottest longitude is east of the substellar point
     P = np.asarray(pc.hu_profile(jnp.asarray(1.)))
     assert 15. < np.degrees(xi[np.argmax(P)]) < 25.
@@ -258,6 +271,53 @@ def test_hu_boundaries():
         assert hot.max() <= x2 < hot.max() + 2 * np.pi / 1024
     g = jax.grad(lambda t: pc.hu_phase_integral(*pc.hu_boundaries(P, 2000., t)))(1500.)
     assert np.isfinite(float(g)) and float(g) > 0
+
+
+def test_hu_thermal_against_quadrature():
+    """The thermal flux of Hu et al., as a fit computes it (on the phase grid, then
+    interpolated), against scipy's adaptive quadrature over longitude (split at the
+    terminator) of scipy's profile. At small eps the profile falls to 0 at the terminator
+    as distance^1/4: fixed longitude nodes were off by 1e-2 of the peak in the infrared."""
+    from scipy.integrate import quad
+
+    par = dict(abond=0.1, fgreen=1., teff=6000., a=2.5, p=0.15)
+    x, w = np.polynomial.legendre.leggauss(40)
+    lat = 0.5 * np.pi * x
+    wlat = 0.5 * np.pi * w * np.cos(lat) ** 2
+    T0 = par['fgreen'] * par['teff'] / np.sqrt(par['a']) * (1. - par['abond']) ** 0.25
+    alpha = np.array([-2.9, -1.7, -0.6, 0.15, 1.1, 2.3, 3.05])
+    # band (um): (eps, tolerance / peak). Below eps = 1e-3 the terminator layers are
+    # thinner than the profile's grid (5e-5 - 2e-4 of the peak at 15 um); the linear
+    # blend that stood in for the table there was off by 5e-3 at 15 um for eps = 3e-4.
+    cases = {(4., 5.): [(0., 1e-5), (0.01, 1e-5), (0.3, 1e-5), (-1., 1e-5)],
+             (0.6, 1.): [(0., 1e-5), (0.01, 1e-5), (0.3, 1e-5), (-1., 1e-5)],
+             (13., 17.): [(3e-4, 3e-4), (-3e-5, 3e-4)]}
+    for (lo, hi), runs in cases.items():
+        wl = np.linspace(lo - 0.05, hi + 0.15, 60) * 1e-6
+        tab = pc.band_planck_table(wl, ((wl > lo * 1e-6) & (wl < hi * 1e-6)).astype(float))
+        star = float(pc.band_planck(tab, par['teff']))
+        planck = jax.jit(lambda T: pc.band_planck(tab, T))
+        for eps, tol in runs:
+            prof = _hu_reference_profile(eps)
+
+            def lon(u, al):
+                T = T0 * prof(u - al) * np.cos(lat) ** 0.25
+                return np.cos(u) * np.sum(wlat * np.asarray(planck(T)))
+
+            ref = []
+            for al in alpha:
+                c = np.mod(al, np.pi) - 0.5 * np.pi
+                ref.append(sum(quad(lon, l, h, args=(al,), epsabs=0., epsrel=1e-10, limit=200)[0]
+                               for l, h in ((-0.5 * np.pi, c), (c, 0.5 * np.pi))))
+            ref = par['p'] ** 2 * np.array(ref) / (np.pi * star)
+            P = pc.hu_profile(jnp.asarray(eps))
+            Fg = pc.hu_thermal_grid(P, **par, table=tab)
+            peak = float(jnp.max(Fg))
+            fit = np.asarray(pc.periodic_interp(Fg, jnp.asarray(alpha)))
+            assert np.max(np.abs(fit - ref)) < tol * peak, (lo, eps)
+            # the phase grid: interpolating from it is as good as computing at the phases
+            direct = np.asarray(pc.hu_thermal(alpha, P, **par, table=tab))
+            assert np.max(np.abs(fit - direct)) < 1e-6 * peak, (lo, eps)
 
 
 def test_lambert_sphere_against_disk_integration():

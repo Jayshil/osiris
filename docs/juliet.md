@@ -38,7 +38,7 @@ results = dataset.fit(sampler='blackjax-nuts')     # or 'blackjax-nss', 'blackja
 | kelp filters, stellar temperature | `kelp_filt_wav`, `kelp_filt_trans`, `stellar_teff` options of `fit` | `filters=` of `load` (metres), a `teff` prior |
 | kelp thermal integral | kelp's grid, `kelp_ntheta`, `kelp_nphi` (75 x 5: 1e-3 of the peak) | Gauss-Legendre quadrature (1e-7), no options |
 | kelp inhomogeneous normalisation | maximum over the data's phases | maximum over the orbit |
-| kelp interpolation knots | `kelp_*_interpolation_knots` | not taken (the model is evaluated on a fixed phase grid) |
+| kelp interpolation knots | `kelp_*_interpolation_knots` | not taken: the thermal model is computed on a fixed grid of 512 phases over the orbit and interpolated to the data (cubic Hermite); the reflection models are evaluated at every data phase |
 | `fp_` with a physical phase curve alone | optional, unused | refused as unused: the model gives the eclipse depth |
 | Lambertian with supersampling | fails (batman's true anomaly has the supersampled length) | at the central times, as the other phase curves |
 
