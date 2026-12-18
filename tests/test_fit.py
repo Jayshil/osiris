@@ -653,6 +653,48 @@ def test_rv_gp_and_linear_evaluate_against_juliet(tmp_path, monkeypatch):
     assert tab['n'][0] == t.size and n == 30
 
 
+def test_divergence_warning_names_parameters_and_the_target_accept_used():
+    """The report says in which parameters the divergent draws sit (at the edges of their
+    posterior), counts them per chain, and suggests a target_accept above the one used."""
+    rng = np.random.default_rng(4)
+    x = rng.normal(size=(4, 500, 3))
+    div = np.zeros((4, 500), bool)
+    # 12 divergences, all in the tails of 'jit', at ordinary values of 'a' and 'b'
+    for c, i in [(0, 3), (1, 10), (1, 40), (1, 77), (1, 120), (1, 300), (1, 410), (1, 450),
+                 (2, 5), (3, 9), (3, 200), (3, 333)]:
+        div[c, i] = True
+        x[c, i, 2] = 3.5 * rng.choice([-1., 1.])
+        x[c, i, :2] = rng.normal(scale=0.5, size=2)
+    st = dict(logdensity=np.zeros((4, 500)), diverging=div, num_steps=np.full((4, 500), 7),
+              accept=np.full((4, 500), 0.9), step_size=np.full(4, 0.3))
+    names = ['a', 'b', 'sigma_w_X']
+
+    def report(ta, d=div):
+        s = dict(st, diverging=d)
+        line = [ln for ln in JaxResults('blackjax-nuts', names, x, np.zeros((4, 500)), s,
+                                        settings={'target_accept': ta}).report().split('\n')
+                if 'divergent' in ln]
+        return line[0]
+
+    r = JaxResults('blackjax-nuts', names, x, np.zeros((4, 500)), st)
+    assert r.divergence_edges() == [('sigma_w_X', 12)]
+    line = report(0.9)
+    assert '12 divergent transitions (per chain: 1, 7, 1, 3)' in line
+    assert 'sigma_w_X (12 of 12)' in line and 'uniform prior from 0' in line
+    assert 'target_accept (0.9 used; try 0.95)' in line and "'a'" not in line and ' a (' not in line
+    assert 'target_accept (0.95 used; try 0.99)' in report(0.95)
+    assert 'target_accept is already 0.99' in report(0.99)
+    # divergences at ordinary values: no parameter named, the generic advice
+    rand = np.zeros((4, 500), bool)
+    rand[rng.integers(0, 4, 12), rng.integers(0, 500, 12)] = True
+    line = report(0.9, rand)
+    assert 'edges' not in line and 'try 0.95) or reparametrise.' in line
+    # too few to say
+    few = np.zeros((4, 500), bool)
+    few[1, 10] = few[1, 40] = True
+    assert 'edges' not in report(0.9, few)
+
+
 # ----------------------------------------------------------------------
 # Fits
 # ----------------------------------------------------------------------

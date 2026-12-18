@@ -228,14 +228,68 @@ class JaxResults:
         if low:
             lines.append(f'WARNING: ESS < {ESS_MIN} for {low}: increase nsamples.')
         if m['divergences']:
-            lines.append(f'WARNING: {m["divergences"]} divergent transitions: the posterior has regions '
-                         'the step size cannot follow; raise target_accept (e.g. 0.95) or '
-                         'reparametrise.')
+            lines.append(self._divergence_warning(m['divergences']))
         if m['max_tree_depth_hits']:
             lines.append(f'WARNING: {m["max_tree_depth_hits"]} draws reached the maximum tree depth; '
                          'raise max_tree_depth or try dense_mass=True.')
         self._report_keep(lines)
         return '\n'.join(lines)
+
+    def divergence_edges(self, tail=0.1, alpha=0.01):
+        """Free parameters at the edges of whose posterior the divergent draws sit.
+
+        A divergent draw is counted against a parameter when it lies outside the
+        central ``1 - 2 tail`` of that parameter's posterior (all draws). A parameter
+        is returned when that count is too high to be chance (binomial, probability
+        ``2 tail`` per draw, below ``alpha`` divided by the number of parameters).
+        Typical cause: a parameter the data do not constrain, whose posterior is flat
+        over part of its prior and then falls steeply (e.g. a jitter far below the
+        errors on a log-uniform prior). Returns ``[(name, count)]``, most first; empty
+        with fewer than 3 divergences (too few to say)."""
+        from scipy.stats import binom
+        div = np.asarray(self.stats.get('diverging', ()), bool).reshape(-1)
+        n = int(div.sum())
+        if n < 3 or div.size != self.samples.shape[0] * self.samples.shape[1]:
+            return []
+        flat = self.samples.reshape(div.size, -1)
+        out = []
+        for i, name in enumerate(self.names):
+            lo, hi = np.percentile(flat[:, i], [100. * tail, 100. * (1. - tail)])
+            x = flat[div, i]
+            k = int(np.sum((x < lo) | (x > hi)))
+            if binom.sf(k - 1, n, 2. * tail) < alpha / len(self.names):
+                out.append((name, k))
+        return sorted(out, key=lambda e: -e[1])
+
+    def _divergence_warning(self, n):
+        """The report's line on ``n`` divergent transitions: per chain, the parameters
+        they concentrate in (:meth:`divergence_edges`) and the target_accept to try."""
+        per = np.asarray(self.stats['diverging'], bool).reshape(self.samples.shape[0], -1).sum(axis=1)
+        text = f'WARNING: {n} divergent transitions'
+        if per.size > 1:
+            text += ' (per chain: ' + ', '.join(str(int(c)) for c in per) + ')'
+        text += ': the posterior has regions the step size cannot follow.'
+        edges = self.divergence_edges()
+        if edges:
+            shown = ', '.join(f'{name} ({k} of {n})' for name, k in edges[:5])
+            text += (f' They sit at the edges (outside the central 80%) of {shown}: often a '
+                     'parameter the data do not constrain, flat over part of its prior up to a '
+                     'steep fall; reparametrise it or change its prior')
+            if any(name.startswith('sigma_w') for name, _ in edges):
+                text += (' (a jitter far below the errors: a uniform prior from 0 instead of a '
+                         'log-uniform one, or fixed)')
+            text += '.'
+        ta = self.settings.get('target_accept')
+        if ta is None:
+            text += ' Raise target_accept (e.g. 0.95) or reparametrise.'
+        elif float(ta) < 0.99:
+            nxt = 0.95 if float(ta) < 0.95 else 0.99
+            text += (f' {"Or r" if edges else "R"}aise target_accept ({float(ta):g} used; try '
+                     f'{nxt:g})' + ('.' if edges else ' or reparametrise.'))
+        else:
+            text += (f' target_accept is already {float(ta):g}: '
+                     + ('change those priors or parametrisations.' if edges else 'reparametrise.'))
+        return text
 
     def _report_keep(self, lines):
         if self.keep is None:

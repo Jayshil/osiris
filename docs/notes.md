@@ -1301,3 +1301,22 @@ refuse them, as before.
 - `test_evaluate_at_new_times_is_the_fit_model`: `evaluate(t=...)` (model, every component,
   `evaluate_transit`, supersampling) equals the forward model and `components` on `inputs`
   to 1e-15.
+
+### 3.17 Where the divergences are (2026-12-18)
+
+Prompted by a real fit (WASP-18 b, TESS sector 96, occultation only, SHO GP, `target_accept`
+0.95): 13 divergences, all at the ends of `sigma_w` (log-uniform 0.1 to 1000 ppm, errors 540
+ppm). A jitter far below the errors is unconstrained: its posterior is flat in log down to the
+prior's floor and falls steeply above ~30 ppm (the likelihood changes as `sigma_w^2 =
+exp(2 log sigma_w)`), which a step size tuned to the bulk overshoots. The divergences followed
+the step size (chains at 0.32, 0.22, 0.18, 0.12: 10, 1, 2, 0 divergences); `fp` agreed between
+chains to 1 ppm (sd 25), correlation with `log sigma_w` -0.02. A transit + eclipse fit of
+another sector had the same jitter posterior and no divergences: its step size was 0.04-0.06.
+
+The report's warning said "raise target_accept (e.g. 0.95)" when 0.95 was used. Now
+`JaxResults.divergence_edges()` returns the free parameters whose divergent draws lie outside
+the central 80% of their posterior more often than chance (binomial with probability 0.2,
+below 0.01 / number of parameters; at least 3 divergences), and the warning gives the counts
+per chain, those parameters (with the jitter advice for `sigma_w`), and a `target_accept`
+above the one used (0.95, then 0.99; at 0.99, reparametrise). On the WASP-18 fit it names
+`sigma_w_TESS96` (11 of 13). Test `test_divergence_warning_names_parameters_and_the_target_accept_used`.
