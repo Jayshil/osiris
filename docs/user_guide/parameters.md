@@ -56,6 +56,7 @@ is shared by them. Instrument parameters work the same way (`q1_TESS_GB`,
 | `aglambert_p1` | Lambertian sphere: geometric albedo | |
 | `singlescat_p1`, `g_p1` | kelp homogeneous reflection: single-scattering albedo, asymmetry | |
 | `agkelp_p1`, `w0_p1`, `wp_p1`, `x1_p1`, `x2_p1` (or `x1prime_p1`, `x2prime_p1`) | kelp inhomogeneous reflection: geometric albedo, single-scattering albedos, band longitudes | –, –, –, degrees |
+| `gkelp_p1` (instead of `agkelp_p1`) | kelp inhomogeneous reflection: asymmetry factor `g` in (-1, 1); the geometric albedo follows from it | – |
 | `wa_p1`, `wb_p1` (instead of `w0_p1`, `wp_p1`); `y1_p1`, `y2_p1` (instead of `x1_p1`, `x2_p1`) | kelp inhomogeneous reflection, Kipping-style: each in [0, 1]; uniform priors are uniform over `w0 + wp <= 1` and over `sin x1 <= sin x2` | – |
 | `cml11_p1`, `hotspotoff_p1`, `wdrag_p1`, `alpha_p1`, `fprime_p1` | kelp thermal emission: C₁₁, hot-spot offset, drag frequency, α, greenhouse factor f′ | –, degrees, –, –, – |
 | `abond_p1`, `epsilon_p1`, `fgreen_p1` | Hu et al. (2015): Bond albedo, radiative/advective time ratio (> 0: eastward), greenhouse factor | |

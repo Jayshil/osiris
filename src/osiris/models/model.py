@@ -58,7 +58,7 @@ from . import gp as _gp, orbit, planet
 from . import phasecurves as _pcm
 from ..distributions import PriorSet
 from ..priors import (DEFAULT_NUISANCE, PHASE_CURVE_MODELS, THERMAL_MODELS, MissingPriorError,
-                      _gp_defaults, _ramp_defaults, _rv_defaults, prior_centre)
+                      phase_curve_keys, _gp_defaults, _ramp_defaults, _rv_defaults, prior_centre)
 from .systematics import ramp_terms
 
 #: width of the soft positivity wall of maps with ``positive='grid'`` (stellar-flux units)
@@ -69,6 +69,11 @@ __all__ = ['JaxModel']
 _LOG2PI = np.log(2. * np.pi)
 # Kipping-style parameters of kelp's inhomogeneous reflection (each in [0, 1])
 _KIPPING = ('wa', 'wb', 'y1', 'y2')
+# bounded alternative parameters of kelp's inhomogeneous reflection: (lower, upper, what)
+_KELP_BOUNDS = {**{q: (0., 1., 'the Kipping-style parameters wa, wb, y1, y2 must lie in [0, 1]; '
+                               'uniform [0, 1] gives a uniform prior over the allowed region')
+                   for q in _KIPPING},
+                'gkelp': (-1., 1., 'the asymmetry factor gkelp must lie in (-1, 1)')}
 
 
 def _prior_support(prior):
@@ -443,7 +448,7 @@ class JaxModel:
             return any(k.split('_')[0] == head and (inst in k.split('_') or len(k.split('_')) == 2)
                        for k in P)
 
-        physical = [kind for kind, (key, _, _) in PHASE_CURVE_MODELS.items() if applies(key)]
+        physical = [kind for kind in PHASE_CURVE_MODELS if any(applies(k) for k in phase_curve_keys(kind))]
         eclipse = applies('fp') or bool(physical)
         sine, ca = applies('phaseoffset'), applies('C1')
         has_map = {tag for tag, em in self.maps.items() if _planet_suffix(P, em.first_param, inst, tag) is not None}
@@ -525,7 +530,8 @@ class JaxModel:
                         # Hu et al.'s model already has reflection (with clouds when tcond is
                         # given) and thermal emission: another physical model counts one twice
                         hu = comps[kinds.index('hu')]['names']['abond']
-                        others = {PHASE_CURVE_MODELS[k][2]: comps[kinds.index(k)]['names'][PHASE_CURVE_MODELS[k][0]]
+                        others = {PHASE_CURVE_MODELS[k][2]: next(v for q, v in comps[kinds.index(k)]['names'].items()
+                                                                 if q in phase_curve_keys(k))
                                   for k in kinds if k != 'hu'}
                         self.problems.append(
                             f'Dataset {inst}: {hu} (Hu et al. (2015) phase curve) with '
@@ -631,8 +637,9 @@ class JaxModel:
         if not cfg['traneclipse']:
             return out
         for kind in cfg['pc']:
-            key, params, what = PHASE_CURVE_MODELS[kind]
-            sf = _planet_suffix(P, key, inst, tag)
+            _, params, what = PHASE_CURVE_MODELS[kind]
+            sf = next((s for s in (_planet_suffix(P, k, inst, tag) for k in phase_curve_keys(kind))
+                       if s is not None), None)
             if sf is None:
                 continue
             params = list(params)
@@ -657,13 +664,15 @@ class JaxModel:
 
     def _kelp_inhomogeneous_params(self, tag, sf):
         """Parameters of kelp's inhomogeneous reflection of planet ``tag`` (suffix ``sf``):
-        ``agkelp``, the albedos (``wa``, ``wb`` or ``w0``, ``wp``) and the band (``y1``, ``y2``,
-        ``x1prime``, ``x2prime`` or ``x1``, ``x2``), the first set with a prior in each
-        group. Priors of two sets of one group, and Kipping-style priors outside [0, 1], are
-        problems."""
+        the geometric albedo or the asymmetry factor (``gkelp`` or ``agkelp``), the albedos
+        (``wa``, ``wb`` or ``w0``, ``wp``) and the band (``y1``, ``y2``, ``x1prime``,
+        ``x2prime`` or ``x1``, ``x2``), the first set with a prior in each group. Priors of two
+        sets of one group, and priors of ``wa``, ``wb``, ``y1``, ``y2`` beyond [0, 1] or of
+        ``gkelp`` beyond (-1, 1), are problems."""
         P = self.priors
-        params = ['agkelp']
-        for group in ((('wa', 'wb'), ('w0', 'wp')), (('y1', 'y2'), ('x1prime', 'x2prime'), ('x1', 'x2'))):
+        params = []
+        for group in ((('gkelp',), ('agkelp',)), (('wa', 'wb'), ('w0', 'wp')),
+                      (('y1', 'y2'), ('x1prime', 'x2prime'), ('x1', 'x2'))):
             given = [s for s in group if any(f'{q}_{tag}{sf}' in P for q in s)]
             if len(given) > 1:
                 msg = (f'kelp inhomogeneous reflection of {tag}: priors on ' +
@@ -674,12 +683,14 @@ class JaxModel:
             params += list(given[0] if given else group[-1])
         for q in params:
             k = f'{q}_{tag}{sf}'
-            if q in _KIPPING and k in P:
+            if q in _KELP_BOUNDS and k in P:
+                a, b, what = _KELP_BOUNDS[q]
                 lo, hi = _prior_support(P[k])
-                msg = (f'{k}: the Kipping-style parameters wa, wb, y1, y2 must lie in [0, 1] (prior '
-                       f'support [{lo}, {hi}]); uniform [0, 1] gives a uniform prior over the allowed '
-                       'region.')
-                if not (lo >= 0. and hi <= 1.) and msg not in self.problems:
+                bad = not (lo >= a and hi <= b)
+                if q == 'gkelp':                       # |g| = 1 is excluded (a fixed value there)
+                    bad = bad or (lo == hi and abs(lo) >= 1.)
+                msg = f'{k}: {what} (prior support [{lo}, {hi}]).'
+                if bad and msg not in self.problems:
                     self.problems.append(msg)
         return params
 
@@ -1087,17 +1098,28 @@ class JaxModel:
         elif kind == 'kelp_inhomogeneous':
             x1, x2 = self._xi(n, 'x1'), self._xi(n, 'x2')
             w0, wp = self._albedos(n)
-            args = (w0, wp, x1, x2, n['agkelp'])
-            psi, g, valid = _pcm.inhomogeneous_reflection(jnp.zeros(1) if alpha is None else alpha, *args)
+            if 'gkelp' in n:                           # the asymmetry factor, A_g from it
+                model = _pcm.inhomogeneous_reflection_g
+                args = (w0, wp, x1, x2, n['gkelp'])
+                psi, ag, valid = model(jnp.zeros(1) if alpha is None else alpha, *args)
+                fitted = {}                            # (g is the fitted gkelp)
+            else:
+                model = _pcm.inhomogeneous_reflection
+                args = (w0, wp, x1, x2, n['agkelp'])
+                psi, g, valid = model(jnp.zeros(1) if alpha is None else alpha, *args)
+                ag = n['agkelp']
+                fitted = dict(g=g)
             valid = valid & (w0 >= 0.) & (wp >= 0.)
             for k in _KIPPING:
                 if k in n:
                     valid = valid & (n[k] >= 0.) & (n[k] <= 1.)
             if alpha is not None:
-                flux = n['agkelp'] * psi * pa2
+                flux = ag * psi * pa2
             else:
-                q = _pcm.integral_phase(lambda x: _pcm.inhomogeneous_reflection(x, *args)[0])
-                der = dict(g=g, q=q, Ab=n['agkelp'] * q)
+                q = _pcm.integral_phase(lambda x: model(x, *args)[0])
+                der = dict(q=q, Ab=ag * q, **fitted)
+                if 'gkelp' in n:
+                    der['Ag'] = ag
                 if 'wa' in n:
                     der.update(w0=w0, wp=wp)
                 if 'y1' in n:
@@ -1260,8 +1282,8 @@ class JaxModel:
         """Derived quantities of the kelp and Hu et al. phase curves of ``planet`` in
         ``inst``: ``{'<model>_<quantity>': value}``: kelp's homogeneous reflection
         (``kelp_Ag``, ``kelp_q``, ``kelp_Ab``: geometric albedo, integral phase function and
-        spherical albedo), its inhomogeneous reflection (``kelpinh_g``, ``kelpinh_q``,
-        ``kelpinh_Ab``; with ``wa``/``wb`` priors also ``kelpinh_w0``, ``kelpinh_wp``, with
+        spherical albedo), its inhomogeneous reflection (``kelpinh_g``, or ``kelpinh_Ag`` with a
+        ``gkelp`` prior, ``kelpinh_q``, ``kelpinh_Ab``; with ``wa``/``wb`` priors also ``kelpinh_w0``, ``kelpinh_wp``, with
         ``y1``/``y2`` priors ``kelpinh_x1``, ``kelpinh_x2`` in degrees), Hu et al.'s model (``hu_r0``, ``hu_r1``: reflectivities, ``hu_xi1``,
         ``hu_xi2``: the low-reflectivity band, degrees, with ``tcond``; ``hu_Ag``) and Hu et al.'s
         reflection (``hurefl_Ag``, ``hurefl_Ab``); Lambertian (``lambert_Ab = 3/2 A_g``)."""

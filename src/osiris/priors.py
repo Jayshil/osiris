@@ -35,7 +35,8 @@ import numpy as np
 __all__ = ['check_name', 'normalise_priors', 'model_report', 'covers', 'priors_to_text', 'gp_variables',
            'check_phase_curves', 'check_groups', 'expand_group_priors', 'expand_group_options',
            'stray_priors', 'lognormal_log_parameters', 'lognormal_mean_sd', 'DEFAULT_NUISANCE',
-           'MissingPriorError', 'prior_centre', 'PHASE_CURVE_MODELS', 'THERMAL_MODELS']
+           'MissingPriorError', 'prior_centre', 'PHASE_CURVE_MODELS', 'PHASE_CURVE_ALT_KEYS',
+           'phase_curve_keys', 'THERMAL_MODELS']
 
 # Words that occur as parts of juliet parameter names. juliet splits names on
 # '_' and matches instruments against the parts, so a dataset may not be
@@ -44,7 +45,7 @@ _RESERVED = {'p', 'P', 't0', 'a', 'b', 'rho', 'inc', 'ecc', 'e', 'omega', 'w', '
              'q1', 'q2', 'q3', 'q4', 'u1', 'u2', 'c1', 'c2', 'c3', 'c4', 'fp', 'C1', 'C2',
              'D1', 'D2', 'L', 'mflux', 'mdilution', 'GP', 'lc', 'rv', 'phaseoffset', 'dt', 'T',
              'secosomega', 'sesinomega', 'esinomega', 'ecosomega', 'r1', 'r2', 'K', 'mu',
-             'aglambert', 'singlescat', 'g', 'agkelp', 'w0', 'wp', 'x1', 'x2', 'x1prime', 'x2prime', 'wa', 'wb', 'y1', 'y2',
+             'aglambert', 'singlescat', 'g', 'agkelp', 'w0', 'wp', 'x1', 'x2', 'x1prime', 'x2prime', 'wa', 'wb', 'y1', 'y2', 'gkelp',
              'cml11', 'hotspotoff', 'wdrag', 'alpha', 'fprime', 'abond', 'epsilon', 'fgreen', 'tcond',
              'kappa', 'refl0', 'refl1', 'xi1', 'xi2', 'teff', 'phi'}
 
@@ -94,7 +95,8 @@ def gp_variables(priors, ds):
 #: the suffix of the first one. kelp's inhomogeneous model may take ``x1prime``/``x2prime``
 #: (the sines of ``x1``/``x2``) or ``y1``/``y2`` instead of ``x1``/``x2``, and ``wa``/``wb``
 #: instead of ``w0``/``wp`` (Kipping-style, each in [0, 1]: see
-#: :func:`osiris.models.phasecurves.albedos_from_kipping` and ``longitudes_from_kipping``); Hu et al.'s full model takes ``tcond`` and ``kappa``
+#: :func:`osiris.models.phasecurves.albedos_from_kipping` and ``longitudes_from_kipping``), and
+#: ``gkelp`` instead of ``agkelp`` (:data:`PHASE_CURVE_ALT_KEYS`); Hu et al.'s full model takes ``tcond`` and ``kappa``
 #: for clouds (or a molten surface) that follow the temperature map. The thermal models need
 #: a ``teff`` prior (stellar effective temperature, K) and the filter of each instrument.
 PHASE_CURVE_MODELS = {
@@ -106,7 +108,18 @@ PHASE_CURVE_MODELS = {
     'hu_reflection': ('refl0', ('refl0', 'refl1', 'xi1', 'xi2'), 'Hu et al. (2015) reflection'),
 }
 THERMAL_MODELS = ('kelp_thermal', 'hu')
-_PC_KEYS = tuple(v[0] for v in PHASE_CURVE_MODELS.values())
+#: Parameters that switch a physical model on instead of its first one: kelp's inhomogeneous
+#: model takes the asymmetry factor ``gkelp`` (in (-1, 1)) instead of the geometric albedo
+#: ``agkelp``, which then follows from it (:func:`osiris.models.phasecurves.ag_from_g`).
+PHASE_CURVE_ALT_KEYS = {'kelp_inhomogeneous': ('gkelp',)}
+
+
+def phase_curve_keys(kind):
+    """The parameters whose prior switches the physical model ``kind`` on."""
+    return (PHASE_CURVE_MODELS[kind][0],) + PHASE_CURVE_ALT_KEYS.get(kind, ())
+
+
+_PC_KEYS = tuple(k for kind in PHASE_CURVE_MODELS for k in phase_curve_keys(kind))
 
 DEFAULT_NUISANCE = {
     'mdilution': ('fixed', 1.0),

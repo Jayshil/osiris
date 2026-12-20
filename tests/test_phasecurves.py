@@ -587,6 +587,77 @@ def test_kelp_inhomogeneous_kipping_prior_rules():
                                                                    y1_p1=('beta', [2., 2.]))), **_data()).model()
 
 
+def test_ag_from_g_inverts_g_from_ag():
+    """``ag_from_g`` and ``g_from_ag`` are inverses, every ``g`` in (-1, 1) gives an allowed
+    albedo, and the model from ``g`` is the model from its albedo."""
+    rng = np.random.default_rng(4)
+    n = 5000
+    g = rng.uniform(-0.99, 0.99, n)
+    w0 = rng.uniform(0., 0.5, n) * rng.integers(0, 2, n)
+    wp = rng.uniform(0.01, 1., n) * (1. - w0)
+    x1, x2 = np.sort(np.arcsin(rng.uniform(-1., 1., (2, n))), axis=0)
+    ag = np.asarray(jax.vmap(pc.ag_from_g)(g, w0, wp, x1, x2))
+    gb, ok = jax.vmap(pc.g_from_ag)(ag, w0, wp, x1, x2)
+    assert np.all(np.asarray(ok))
+    np.testing.assert_allclose(np.asarray(gb), g, rtol=0, atol=1e-11)
+    for i in range(5):
+        psi_g, ag_g, ok_g = pc.inhomogeneous_reflection_g(ALPHA, w0[i], wp[i], x1[i], x2[i], g[i])
+        psi_a, g_a, ok_a = pc.inhomogeneous_reflection(ALPHA, w0[i], wp[i], x1[i], x2[i], ag[i])
+        assert bool(ok_g) and bool(ok_a) and float(ag_g) == pytest.approx(ag[i], rel=1e-13)
+        np.testing.assert_allclose(np.asarray(psi_g), np.asarray(psi_a), rtol=0, atol=1e-10)
+    assert not bool(pc.inhomogeneous_reflection_g(ALPHA, 0., 0.9, -0.2, 0.5, 1.)[2])
+
+
+GKELP = {'gkelp_p1': ('uniform', [-1., 1.]), 'wa_p1': ('uniform', [0., 1.]), 'wb_p1': ('uniform', [0., 1.]),
+         'y1_p1': ('uniform', [0., 1.]), 'y2_p1': ('uniform', [0., 1.])}
+
+
+def test_kelp_inhomogeneous_gkelp_through_load():
+    """A ``gkelp`` prior instead of ``agkelp`` switches kelp's inhomogeneous model on, with
+    the albedo from :func:`ag_from_g` (reported as ``kelpinh_Ag``); with ``wa``/``wb`` and
+    ``y1``/``y2`` every prior draw is allowed (no -inf region left); gradients are finite."""
+    pri = dict(_base(), **GKELP, **_nuisance())
+    assert osiris.priors.model_report(pri, ['CH'])['CH']['phasecurve']
+    m = _quiet(osiris.load, priors=pri, **_data()).model()
+    assert set(m.config['CH']['planets'][0]['pc'][0]['names']) == {'gkelp', 'wa', 'wb', 'y1', 'y2'}
+    phase = np.linspace(-0.45, 0.45, 91)
+    for x in m.prior_set.sample(np.random.default_rng(5), 20):
+        assert np.isfinite(float(m.log_likelihood(x)))
+        pv = m.params(jnp.asarray(x))
+        w0, wp = pc.albedos_from_kipping(pv['wa_p1'], pv['wb_p1'])
+        x1, x2 = pc.longitudes_from_kipping(pv['y1_p1'], pv['y2_p1'])
+        ag = pc.ag_from_g(pv['gkelp_p1'], w0, wp, x1, x2)
+        psi = pc.inhomogeneous_reflection(jnp.asarray(2. * np.pi * phase), w0, wp, x1, x2, ag)[0]
+        a, p = float(pv['a_p1']), float(pv['p_p1'])
+        F = np.asarray(ag * psi * (p / a) ** 2)
+        # (the phase from the times near 2.46e6 d is rounded to ~1e-10)
+        np.testing.assert_allclose(np.asarray(m.planet_phase_curve(pv, 'CH', 'p1', jnp.asarray(phase))), F,
+                                   rtol=0, atol=1e-8 * np.abs(F).max())
+        der = m.phase_curve_parameters(pv, 'CH', 'p1')
+        assert float(der['kelpinh_Ag']) == pytest.approx(float(ag), rel=1e-12)
+        assert 'kelpinh_g' not in der
+        assert np.all(np.isfinite(np.asarray(jax.grad(m.log_density)(jnp.asarray(m.prior_set.unconstrain(x))))))
+
+
+def test_kelp_inhomogeneous_gkelp_prior_rules():
+    """``agkelp`` and ``gkelp`` together, or ``gkelp`` beyond (-1, 1), are refused; Hu et al.'s
+    model with a ``gkelp`` one names it."""
+    def problems(**pri):
+        with pytest.raises(osiris.MissingPriorError) as err:
+            _quiet(osiris.load, priors=dict(_base(), **_nuisance(), **pri), **_data())
+        return err.value.problems
+    assert any('gkelp_p1 and agkelp_p1' in p for p in problems(**GKELP, agkelp_p1=('uniform', [0., 0.6])))
+    for bad in (('uniform', [-2., 1.]), ('normal', [0., 0.2]), ('fixed', 1.)):
+        assert any('gkelp_p1: the asymmetry factor' in p for p in problems(**dict(GKELP, gkelp_p1=bad)))
+    # a truncated normal within (-1, 1) (e.g. Heng et al. 2021's g prior) is fine
+    _quiet(osiris.load, priors=dict(_base(), **_nuisance(), **dict(GKELP, gkelp_p1=(
+        'truncatednormal', [0., 0.2, -1., 1.]))), **_data()).model()
+    pri = dict(_base(), **MODELS['hu'], **GKELP, **_nuisance())
+    with pytest.raises(osiris.MissingPriorError, match='counted twice') as err:
+        _quiet(osiris.load, priors=pri, filters={'CH': _filter()}, **_data())
+    assert any('abond_p1' in p and 'gkelp_p1' in p for p in err.value.problems)
+
+
 def test_hu_is_not_combined_with_other_physical_models():
     """Hu et al.'s model has reflection and thermal emission: with another physical model
     for the same planet and instrument one would be counted twice (an error naming both);

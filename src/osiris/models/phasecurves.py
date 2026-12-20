@@ -48,7 +48,8 @@ import jax
 import jax.numpy as jnp
 
 __all__ = ['phase_angle', 'lambertian', 'lambert_phase_function', 'homogeneous_reflection',
-           'inhomogeneous_reflection', 'inhomogeneous_sobolev', 'g_from_ag', 'integral_phase',
+           'inhomogeneous_reflection', 'inhomogeneous_reflection_g', 'inhomogeneous_sobolev', 'g_from_ag',
+           'ag_from_g', 'integral_phase',
            'albedos_from_kipping', 'longitudes_from_kipping', 'band_planck_table', 'band_planck', 'kelp_thermal_grid', 'periodic_interp',
            'hu_reflection_phase', 'hu_phase_integral', 'hu_profile', 'hu_boundaries',
            'hu_thermal', 'hu_thermal_grid', 'PHASE_GRID', 'H_PLANCK', 'C_LIGHT', 'K_BOLTZMANN']
@@ -166,9 +167,10 @@ def homogeneous_reflection(alpha, omega, g):
     return psi, ag
 
 
-def g_from_ag(ag, w0, wp, x1, x2):
-    """Asymmetry factor ``g`` of the inhomogeneous model from the geometric albedo (kelp
-    ``_g_from_ag``) and whether it exists (``1 + 8 C_3 >= 0`` and ``|g| < 1``)."""
+def _ag_terms(w0, wp, x1, x2):
+    """``(D, N)`` of kelp's relation between the geometric albedo and the asymmetry factor
+    of the inhomogeneous model: ``16 pi A_g = C3 D + N`` with ``C3 = (1 - g) / (1 + g)^2``
+    (kelp ``_g_from_ag``)."""
     eps, epsp = _eps(w0), _eps(wp)
     RL = eps / 2. * (1. + eps) ** 2 * (2. - eps)
     RLp = epsp / 2. * (1. + epsp) ** 2 * (2. - epsp)
@@ -180,14 +182,31 @@ def g_from_ag(ag, w0, wp, x1, x2):
     C1 = (w0 * RL * jnp.pi / 12. + wp * RLp / 12. * (x1 - x2 + jnp.pi + 0.5 * (jnp.sin(2. * x1) - jnp.sin(2. * x2)))
           + jnp.pi * w0 * RC / 32. + 3. * jnp.pi * wp * RCp / 64.
           * (2. / 3. + 3. / 8. * (jnp.sin(x1) - jnp.sin(x2)) + 1. / 24. * (jnp.sin(3. * x1) - jnp.sin(3. * x2))))
-    C3 = ((16. * jnp.pi * ag - 32. * C1 - 2. * jnp.pi * w0 * C - jnp.pi * wp * C2 * Cp)
-          / (2. * jnp.pi * w0 + jnp.pi * wp * C2))
+    D = 2. * jnp.pi * w0 + jnp.pi * wp * C2
+    N = 32. * C1 + 2. * jnp.pi * w0 * C + jnp.pi * wp * C2 * Cp
+    return D, N
+
+
+def g_from_ag(ag, w0, wp, x1, x2):
+    """Asymmetry factor ``g`` of the inhomogeneous model from the geometric albedo (kelp
+    ``_g_from_ag``) and whether it exists (``1 + 8 C_3 >= 0`` and ``|g| < 1``)."""
+    D, N = _ag_terms(w0, wp, x1, x2)
+    C3 = (16. * jnp.pi * ag - N) / D
     disc = 1. + 8. * C3
     small = jnp.abs(C3) < 1e-8
     C3s = jnp.where(small, 1., C3)
     g = jnp.where(small, 1. - 4. * C3 + 16. * C3 ** 2,
                   (_safe_sqrt(disc) - (2. * C3s + 1.)) / (2. * C3s))
     return g, (disc >= 0.) & (jnp.abs(g) < 1.)
+
+
+def ag_from_g(g, w0, wp, x1, x2):
+    """Geometric albedo of the inhomogeneous model from its asymmetry factor ``g`` in
+    (-1, 1), the inverse of :func:`g_from_ag`: ``A_g = (C3 D + N) / (16 pi)`` with
+    ``C3 = (1 - g) / (1 + g)^2``. Every ``g`` in (-1, 1) gives an allowed ``A_g``, whereas
+    ``A_g`` must lie above the value of ``g = 1`` (which depends on the other parameters)."""
+    D, N = _ag_terms(w0, wp, x1, x2)
+    return ((1. - g) / (1. + g) ** 2 * D + N) / (16. * jnp.pi)
 
 
 def _I(alpha, phi):
@@ -278,12 +297,28 @@ def inhomogeneous_reflection(alpha, w0, wp, x1, x2, ag):
     asymmetry factor that gives the geometric albedo ``ag``, and whether the parameters
     are allowed (``g`` exists, ``x1 <= x2``, ``w0 + wp <= 1``)."""
     g, ok = g_from_ag(ag, w0, wp, x1, x2)
-    g = jnp.where(ok, g, 0.)
+    psi, ok2 = _normalised_inhomogeneous(alpha, w0, wp, x1, x2, jnp.where(ok, g, 0.))
+    return psi, jnp.where(ok, g, 0.), ok & ok2
+
+
+def inhomogeneous_reflection_g(alpha, w0, wp, x1, x2, g):
+    """:func:`inhomogeneous_reflection` with the asymmetry factor ``g`` given instead of the
+    geometric albedo: returns ``(Psi, A_g, valid)``, with ``A_g`` from :func:`ag_from_g` and
+    ``valid`` also requiring ``|g| < 1``."""
+    ok = jnp.abs(g) < 1.
+    gs = jnp.where(ok, g, 0.)
+    psi, ok2 = _normalised_inhomogeneous(alpha, w0, wp, x1, x2, gs)
+    return psi, ag_from_g(gs, w0, wp, x1, x2), ok & ok2
+
+
+def _normalised_inhomogeneous(alpha, w0, wp, x1, x2, g):
+    """The inhomogeneous phase function normalised to its maximum over the orbit, and
+    whether the parameters are allowed (``x1 <= x2``, ``w0 + wp <= 1``, a positive flux)."""
     F = inhomogeneous_sobolev(alpha, w0, wp, x1, x2, g)
     Fg = inhomogeneous_sobolev(jnp.asarray(_NORM_GRID), w0, wp, x1, x2, g)
     fmax = _grid_max(Fg, _NORM_GRID)
-    ok = ok & (x1 <= x2) & (w0 + wp <= 1.) & (fmax > 0.)
-    return F / jnp.where(fmax > 0., fmax, 1.), g, ok
+    ok = (x1 <= x2) & (w0 + wp <= 1.) & (fmax > 0.)
+    return F / jnp.where(fmax > 0., fmax, 1.), ok
 
 
 def albedos_from_kipping(wa, wb):
