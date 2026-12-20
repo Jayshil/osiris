@@ -44,7 +44,7 @@ _RESERVED = {'p', 'P', 't0', 'a', 'b', 'rho', 'inc', 'ecc', 'e', 'omega', 'w', '
              'q1', 'q2', 'q3', 'q4', 'u1', 'u2', 'c1', 'c2', 'c3', 'c4', 'fp', 'C1', 'C2',
              'D1', 'D2', 'L', 'mflux', 'mdilution', 'GP', 'lc', 'rv', 'phaseoffset', 'dt', 'T',
              'secosomega', 'sesinomega', 'esinomega', 'ecosomega', 'r1', 'r2', 'K', 'mu',
-             'aglambert', 'singlescat', 'g', 'agkelp', 'w0', 'wp', 'x1', 'x2', 'x1prime', 'x2prime',
+             'aglambert', 'singlescat', 'g', 'agkelp', 'w0', 'wp', 'x1', 'x2', 'x1prime', 'x2prime', 'wa', 'wb', 'y1', 'y2',
              'cml11', 'hotspotoff', 'wdrag', 'alpha', 'fprime', 'abond', 'epsilon', 'fgreen', 'tcond',
              'kappa', 'refl0', 'refl1', 'xi1', 'xi2', 'teff', 'phi'}
 
@@ -92,7 +92,9 @@ def gp_variables(priors, ds):
 #: whose prior switches it on, its parameters, description). Parameters are named
 #: ``<parameter>_p<n>`` (every instrument) or ``<parameter>_p<n>_<instruments>``, all with
 #: the suffix of the first one. kelp's inhomogeneous model may take ``x1prime``/``x2prime``
-#: (the sines of ``x1``/``x2``) instead; Hu et al.'s full model takes ``tcond`` and ``kappa``
+#: (the sines of ``x1``/``x2``) or ``y1``/``y2`` instead of ``x1``/``x2``, and ``wa``/``wb``
+#: instead of ``w0``/``wp`` (Kipping-style, each in [0, 1]: see
+#: :func:`osiris.models.phasecurves.albedos_from_kipping` and ``longitudes_from_kipping``); Hu et al.'s full model takes ``tcond`` and ``kappa``
 #: for clouds (or a molten surface) that follow the temperature map. The thermal models need
 #: a ``teff`` prior (stellar effective temperature, K) and the filter of each instrument.
 PHASE_CURVE_MODELS = {

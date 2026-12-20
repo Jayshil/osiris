@@ -49,7 +49,7 @@ import jax.numpy as jnp
 
 __all__ = ['phase_angle', 'lambertian', 'lambert_phase_function', 'homogeneous_reflection',
            'inhomogeneous_reflection', 'inhomogeneous_sobolev', 'g_from_ag', 'integral_phase',
-           'band_planck_table', 'band_planck', 'kelp_thermal_grid', 'periodic_interp',
+           'albedos_from_kipping', 'longitudes_from_kipping', 'band_planck_table', 'band_planck', 'kelp_thermal_grid', 'periodic_interp',
            'hu_reflection_phase', 'hu_phase_integral', 'hu_profile', 'hu_boundaries',
            'hu_thermal', 'hu_thermal_grid', 'PHASE_GRID', 'H_PLANCK', 'C_LIGHT', 'K_BOLTZMANN']
 
@@ -284,6 +284,30 @@ def inhomogeneous_reflection(alpha, w0, wp, x1, x2, ag):
     fmax = _grid_max(Fg, _NORM_GRID)
     ok = ok & (x1 <= x2) & (w0 + wp <= 1.) & (fmax > 0.)
     return F / jnp.where(fmax > 0., fmax, 1.), g, ok
+
+
+def albedos_from_kipping(wa, wb):
+    """``(w0, wp)`` of the inhomogeneous model from ``wa, wb`` in [0, 1] (Kipping 2013's
+    triangular sampling, as in kelp's documentation): ``w0 + wp = sqrt(wa)`` and
+    ``w0 = sqrt(wa) wb``. Uniform ``wa, wb`` give a uniform prior over the allowed
+    triangle ``w0 >= 0, wp >= 0, w0 + wp <= 1``: the prior of independent uniform ``w0``,
+    ``wp`` with the constraint, without the region where the likelihood is -inf."""
+    s = jnp.sqrt(wa)
+    w0 = s * wb
+    return w0, s - w0
+
+
+def longitudes_from_kipping(y1, y2):
+    """``(x1, x2)`` (radians) of the inhomogeneous model's darker band from ``y1, y2`` in
+    [0, 1]: with ``z2 = sqrt(y2)`` and ``z1 = z2 y1``, ``sin x1 = 2 z1 - 1`` and
+    ``sin x2 = 2 z2 - 1``. Uniform ``y1, y2`` give a uniform prior over
+    ``-1 <= sin x1 <= sin x2 <= 1`` (uniform in the area projected towards the observer at
+    full phase, as Morris et al. 2024's ``x1prime``, ``x2prime``), without fixing a
+    longitude that the band must contain."""
+    z2 = jnp.sqrt(y2)
+    z1 = z2 * y1
+    return (jnp.arcsin(jnp.clip(2. * z1 - 1., -1., 1.)),
+            jnp.arcsin(jnp.clip(2. * z2 - 1., -1., 1.)))
 
 
 def integral_phase(psi_of_alpha, n=256):

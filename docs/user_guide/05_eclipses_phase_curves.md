@@ -42,7 +42,7 @@ there, no `fp_` prior: the eclipse depth is the model's flux at the eclipse.
 | --- | --- | --- |
 | Lambertian (Deline et al. 2022, as juliet) | `aglambert` | geometric albedo `A_g` of a Lambert sphere: `A_g (Rp/r)^2 [sin z + (pi - z) cos z] / pi`, with the orbit's true anomaly, inclination and distance (eccentric orbits too) |
 | kelp homogeneous reflection (Heng, Morris & Kitzmann 2021) | `singlescat`, `g` | single-scattering albedo `omega` in [0, 1) and Henyey-Greenstein asymmetry `g` in (-1, 1) of a uniform atmosphere |
-| kelp inhomogeneous reflection | `agkelp`, `w0`, `wp`, `x1`, `x2` (or `x1prime`, `x2prime` = sin x) | geometric albedo; single-scattering albedos `w0` and `w0 + wp` outside and inside the band of longitudes `x1 <= x2` (degrees, 0 = substellar; kelp's sign, see below) |
+| kelp inhomogeneous reflection | `agkelp`, `w0`, `wp`, `x1`, `x2` (or `x1prime`, `x2prime` = sin x; or `wa`, `wb` and `y1`, `y2`, see below) | geometric albedo; single-scattering albedos `w0` and `w0 + wp` outside and inside the band of longitudes `x1 <= x2` (degrees, 0 = substellar; kelp's sign, see below) |
 | kelp thermal (Morris et al. 2022) | `cml11`, `hotspotoff`, `wdrag`, `alpha`, `fprime`, and `teff` | the temperature map `T = f' T_eff a^-1/2 (1 + h_11)` from Hermite functions: amplitude `C_11`, hot-spot offset (degrees; kelp's sign, see below), drag frequency, `alpha`, greenhouse factor `f'` |
 | Hu et al. (2015) | `abond`, `epsilon`, `fgreen`, and `teff`; optional `tcond`, `kappa` | thermal emission of the rotating photosphere of Cowan & Agol (2011) (Bond albedo, radiative/advective time ratio `epsilon`, positive = eastward winds, greenhouse factor) and Lambertian reflection with reflectivity `r0 = A_B`; with `tcond` (condensation temperature, K) and `kappa = r1/r0`, the dayside colder than `tcond` reflects `r0 + r1` (clouds), the rest `r0`, with `A_B` kept as given |
 | Hu et al. reflection alone | `refl0`, `refl1`, `xi1`, `xi2` | reflectivities `r0` everywhere and `r0 + r1` outside the band `xi1 <= xi2` (degrees, positive = east) |
@@ -54,6 +54,26 @@ derives) and the thermal emission. Do not add `refl0`, `refl1`, `xi1`,
 `load` refuses that, since the reflection or the emission would be counted
 twice. The other models can be added together (e.g. a Lambertian reflection
 and kelp's thermal emission).
+
+kelp's inhomogeneous model allows only `w0 + wp <= 1` and `x1 <= x2`: elsewhere
+the likelihood is -inf, a wall that NUTS hits as divergences when the posterior
+is near it (e.g. a bright region with `w0 + wp` close to 1). Two Kipping (2013)
+style parametrisations, as in kelp's documentation, keep every draw allowed:
+
+- `wa`, `wb` in [0, 1] instead of `w0`, `wp`: `w0 + wp = sqrt(wa)`,
+  `w0 = sqrt(wa) wb`;
+- `y1`, `y2` in [0, 1] instead of `x1`, `x2` (or `x1prime`, `x2prime`):
+  `sin x2 = 2 sqrt(y2) - 1`, `sin x1 = 2 sqrt(y2) y1 - 1`.
+
+With uniform [0, 1] priors they are uniform over the allowed triangles
+(`w0, wp >= 0, w0 + wp <= 1`; `-1 <= sin x1 <= sin x2 <= 1`, i.e. uniform in the
+projected area): the prior of independent uniform `w0`, `wp` (`x1prime`,
+`x2prime` on (-1, 1)) with the constraint, without the wall, and with no
+longitude that the band must contain. The two groups are independent (e.g.
+`wa`, `wb` with `x1prime`, `x2prime`), but one group takes one parametrisation.
+The summary then also reports `kelpinh_w0_p1_<instrument>`, `kelpinh_wp_...` and
+`kelpinh_x1_p1_<instrument>_deg`, `kelpinh_x2_..._deg`; `osiris.models.phasecurves.albedos_from_kipping` and
+`longitudes_from_kipping` (radians) convert posterior samples.
 
 `teff` (the star's effective temperature, K) is one prior for all planets.
 The thermal models need the instrument's bandpass, as wavelengths in metres

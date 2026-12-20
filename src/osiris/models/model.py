@@ -67,6 +67,29 @@ POSITIVITY_SCALE = 1e-6
 __all__ = ['JaxModel']
 
 _LOG2PI = np.log(2. * np.pi)
+# Kipping-style parameters of kelp's inhomogeneous reflection (each in [0, 1])
+_KIPPING = ('wa', 'wb', 'y1', 'y2')
+
+
+def _prior_support(prior):
+    """``(lo, hi)``: the interval a prior dict (``distribution``, ``hyperparameters``) draws from."""
+    kind = str(prior['distribution']).lower()
+    h = np.atleast_1d(np.asarray(prior['hyperparameters'], float))
+    if kind == 'fixed':
+        return float(h[0]), float(h[0])
+    if kind in ('uniform', 'loguniform', 'jeffreys'):
+        return float(h[0]), float(h[1])
+    if kind == 'truncatednormal':
+        return float(h[2]), float(h[3])
+    if kind == 'beta':
+        return 0., 1.
+    if kind == 'modjeffreys':
+        return 0., float(h[1])
+    if kind in ('exponential', 'lognormal'):
+        return 0., np.inf
+    return -np.inf, np.inf
+
+
 # variance of padded points in GP likelihoods of batched fits (relative flux^2): they decouple
 _PAD_VARIANCE = 1e20
 
@@ -613,13 +636,14 @@ class JaxModel:
             if sf is None:
                 continue
             params = list(params)
-            if kind == 'kelp_inhomogeneous' and any(f'{x}prime_{tag}{sf}' in P for x in ('x1', 'x2')):
-                params = [q + 'prime' if q in ('x1', 'x2') else q for q in params]
+            if kind == 'kelp_inhomogeneous':
+                params = self._kelp_inhomogeneous_params(tag, sf)
             if kind == 'hu' and any(f'{q}_{tag}{sf}' in P for q in ('tcond', 'kappa')):
                 params += ['tcond', 'kappa']
             names = {q: f'{q}_{tag}{sf}' for q in params}
             for q, k in names.items():
-                self._need(k, f'{what} of {tag} in {inst}')
+                self._need(k, f'{what} of {tag} in {inst}',
+                           ('uniform', [0., 1.]) if q in _KIPPING else None)
             if kind in THERMAL_MODELS:
                 names['teff'] = 'teff'
             out.append(dict(kind=kind, names=names))
@@ -630,6 +654,34 @@ class JaxModel:
                               'angle is the circular one, from the times of transit and eclipse.')
                 self._warned_eccentric = True
         return out
+
+    def _kelp_inhomogeneous_params(self, tag, sf):
+        """Parameters of kelp's inhomogeneous reflection of planet ``tag`` (suffix ``sf``):
+        ``agkelp``, the albedos (``wa``, ``wb`` or ``w0``, ``wp``) and the band (``y1``, ``y2``,
+        ``x1prime``, ``x2prime`` or ``x1``, ``x2``), the first set with a prior in each
+        group. Priors of two sets of one group, and Kipping-style priors outside [0, 1], are
+        problems."""
+        P = self.priors
+        params = ['agkelp']
+        for group in ((('wa', 'wb'), ('w0', 'wp')), (('y1', 'y2'), ('x1prime', 'x2prime'), ('x1', 'x2'))):
+            given = [s for s in group if any(f'{q}_{tag}{sf}' in P for q in s)]
+            if len(given) > 1:
+                msg = (f'kelp inhomogeneous reflection of {tag}: priors on ' +
+                       ' and '.join('/'.join(f'{q}_{tag}{sf}' for q in s) for s in given) +
+                       ': give one parametrisation.')
+                if msg not in self.problems:
+                    self.problems.append(msg)
+            params += list(given[0] if given else group[-1])
+        for q in params:
+            k = f'{q}_{tag}{sf}'
+            if q in _KIPPING and k in P:
+                lo, hi = _prior_support(P[k])
+                msg = (f'{k}: the Kipping-style parameters wa, wb, y1, y2 must lie in [0, 1] (prior '
+                       f'support [{lo}, {hi}]); uniform [0, 1] gives a uniform prior over the allowed '
+                       'region.')
+                if not (lo >= 0. and hi <= 1.) and msg not in self.problems:
+                    self.problems.append(msg)
+        return params
 
     def _eccentric(self, ecc):
         """False if the eccentricity priors fix a circular orbit."""
@@ -1001,10 +1053,21 @@ class JaxModel:
 
     @staticmethod
     def _xi(n, which):
-        """Longitude (radians) of kelp's ``x1``/``x2`` (degrees) or ``x1prime``/``x2prime``."""
+        """Longitude (radians) of kelp's ``x1``/``x2`` (degrees), ``x1prime``/``x2prime`` or,
+        from ``y1``/``y2``, :func:`~osiris.models.phasecurves.longitudes_from_kipping`."""
+        if 'y1' in n:
+            return _pcm.longitudes_from_kipping(n['y1'], n['y2'])[which == 'x2']
         if which + 'prime' in n:
             return jnp.arcsin(jnp.clip(n[which + 'prime'], -1., 1.))
         return jnp.radians(n[which])
+
+    @staticmethod
+    def _albedos(n):
+        """``(w0, wp)`` of kelp's inhomogeneous reflection: given, or from ``wa``/``wb``
+        (:func:`~osiris.models.phasecurves.albedos_from_kipping`)."""
+        if 'wa' in n:
+            return _pcm.albedos_from_kipping(n['wa'], n['wb'])
+        return n['w0'], n['wp']
 
     def _circular_phase_curve(self, kind, n, alpha, a, p, band):
         """``(flux at phase angles alpha, valid, derived)`` of a kelp or Hu et al. model with
@@ -1023,14 +1086,22 @@ class JaxModel:
                 der = dict(Ag=ag, q=q, Ab=ag * q)
         elif kind == 'kelp_inhomogeneous':
             x1, x2 = self._xi(n, 'x1'), self._xi(n, 'x2')
-            args = (n['w0'], n['wp'], x1, x2, n['agkelp'])
+            w0, wp = self._albedos(n)
+            args = (w0, wp, x1, x2, n['agkelp'])
             psi, g, valid = _pcm.inhomogeneous_reflection(jnp.zeros(1) if alpha is None else alpha, *args)
-            valid = valid & (n['w0'] >= 0.) & (n['wp'] >= 0.)
+            valid = valid & (w0 >= 0.) & (wp >= 0.)
+            for k in _KIPPING:
+                if k in n:
+                    valid = valid & (n[k] >= 0.) & (n[k] <= 1.)
             if alpha is not None:
                 flux = n['agkelp'] * psi * pa2
             else:
                 q = _pcm.integral_phase(lambda x: _pcm.inhomogeneous_reflection(x, *args)[0])
                 der = dict(g=g, q=q, Ab=n['agkelp'] * q)
+                if 'wa' in n:
+                    der.update(w0=w0, wp=wp)
+                if 'y1' in n:
+                    der.update(x1=jnp.degrees(x1), x2=jnp.degrees(x2))
         elif kind == 'kelp_thermal':
             if alpha is not None:
                 Fg = _pcm.kelp_thermal_grid(jnp.radians(n['hotspotoff']), n['wdrag'], n['alpha'], n['cml11'],
@@ -1190,7 +1261,8 @@ class JaxModel:
         ``inst``: ``{'<model>_<quantity>': value}``: kelp's homogeneous reflection
         (``kelp_Ag``, ``kelp_q``, ``kelp_Ab``: geometric albedo, integral phase function and
         spherical albedo), its inhomogeneous reflection (``kelpinh_g``, ``kelpinh_q``,
-        ``kelpinh_Ab``), Hu et al.'s model (``hu_r0``, ``hu_r1``: reflectivities, ``hu_xi1``,
+        ``kelpinh_Ab``; with ``wa``/``wb`` priors also ``kelpinh_w0``, ``kelpinh_wp``, with
+        ``y1``/``y2`` priors ``kelpinh_x1``, ``kelpinh_x2`` in degrees), Hu et al.'s model (``hu_r0``, ``hu_r1``: reflectivities, ``hu_xi1``,
         ``hu_xi2``: the low-reflectivity band, degrees, with ``tcond``; ``hu_Ag``) and Hu et al.'s
         reflection (``hurefl_Ag``, ``hurefl_Ab``); Lambertian (``lambert_Ab = 3/2 A_g``)."""
         pp = self._phase_curve_planet(inst, planet)

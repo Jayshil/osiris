@@ -602,7 +602,7 @@ class fit(MapFit):
             rows.append((f'pcoffmin{sfx}_deg', *q(pc['offset_min']), 'derived'))
             for k in sorted(self.model.phase_curve_parameters(
                     self.evaluator.median_params(), n, tag)):
-                rows.append((f'{k}{sfx}' + ('_deg' if k.startswith('hu_xi') else ''), *q(pc[k]), 'derived'))
+                rows.append((f'{k}{sfx}' + ('_deg' if k.startswith(('hu_xi', 'kelpinh_x')) else ''), *q(pc[k]), 'derived'))
         return rows
 
     def planet_map(self, planet='p1', instrument=None, nsamples=2000, step=2.):

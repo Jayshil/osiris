@@ -507,6 +507,86 @@ def _data(n=200):
     return dict(t_lc={'CH': t}, y_lc={'CH': y}, yerr_lc={'CH': e})
 
 
+def test_kipping_mappings():
+    """``wa, wb`` and ``y1, y2`` map to the documented values, and uniform draws are uniform
+    over the allowed regions: the triangle ``w0, wp >= 0, w0 + wp <= 1`` (density 2) and
+    ``-1 <= sin x1 <= sin x2 <= 1`` (density 1/2)."""
+    w0, wp = pc.albedos_from_kipping(0.81, 0.25)
+    assert (float(w0), float(wp)) == pytest.approx((0.225, 0.675), abs=1e-15)
+    x1, x2 = pc.longitudes_from_kipping(0.5, 0.64)
+    assert (np.sin(float(x1)), np.sin(float(x2))) == pytest.approx((-0.2, 0.6), abs=1e-14)
+    u = np.random.default_rng(2).uniform(size=(4, 400_000))
+    w0, wp = map(np.asarray, pc.albedos_from_kipping(u[0], u[1]))
+    assert w0.min() >= 0. and wp.min() >= 0. and (w0 + wp).max() <= 1.
+    for frac, area in (((w0 < 0.5) & (wp < 0.5), 0.25), (w0 > 0.5, 0.125), (wp > 0.5, 0.125)):
+        assert frac.mean() == pytest.approx(2. * area, abs=4e-3)
+    s1, s2 = (np.sin(np.asarray(x)) for x in pc.longitudes_from_kipping(u[2], u[3]))
+    assert s1.min() >= -1. and s2.max() <= 1. and np.all(s1 <= s2)
+    for frac, area in ((s2 < 0., 0.5), (s1 > 0., 0.5), ((s1 < 0.) & (s2 > 0.), 1.)):
+        assert frac.mean() == pytest.approx(0.5 * area, abs=4e-3)
+
+
+KIPPING = {'agkelp_p1': ('uniform', [0., 0.5]), 'wa_p1': ('uniform', [0., 1.]), 'wb_p1': ('uniform', [0., 1.]),
+           'y1_p1': ('uniform', [0., 1.]), 'y2_p1': ('uniform', [0., 1.])}
+
+
+def test_kelp_inhomogeneous_kipping_through_load():
+    """``wa``/``wb`` and ``y1``/``y2`` priors give kelp's inhomogeneous model with the mapped
+    ``w0``, ``wp``, ``x1``, ``x2`` (also reported as derived quantities); no prior draw
+    breaks ``w0 + wp <= 1`` or ``x1 <= x2``; gradients are finite."""
+    ds = _quiet(osiris.load, priors=dict(_base(), **KIPPING, **_nuisance()), **_data())
+    m = ds.model()
+    names = m.config['CH']['planets'][0]['pc'][0]['names']
+    assert set(names) == {'agkelp', 'wa', 'wb', 'y1', 'y2'}
+    phase = np.linspace(-0.45, 0.45, 91)              # from the eclipse, away from the transit
+    nvalid = 0
+    for x in m.prior_set.sample(np.random.default_rng(3), 20):
+        pv = m.params(jnp.asarray(x))
+        w0, wp = pc.albedos_from_kipping(pv['wa_p1'], pv['wb_p1'])
+        x1, x2 = pc.longitudes_from_kipping(pv['y1_p1'], pv['y2_p1'])
+        psi, _, ok = pc.inhomogeneous_reflection(jnp.asarray(2. * np.pi * phase), w0, wp, x1, x2, pv['agkelp_p1'])
+        assert bool(ok) == np.isfinite(float(m.log_likelihood(x)))
+        if not ok:                                    # (no g for this A_g)
+            continue
+        nvalid += 1
+        a, p = float(pv['a_p1']), float(pv['p_p1'])
+        F = np.asarray(pv['agkelp_p1'] * psi * (p / a) ** 2)
+        # (as above: the phase from the times near 2.46e6 d is rounded to ~1e-10)
+        np.testing.assert_allclose(np.asarray(m.planet_phase_curve(pv, 'CH', 'p1', jnp.asarray(phase))), F,
+                                   rtol=0, atol=1e-8 * np.abs(F).max())
+        der = m.phase_curve_parameters(pv, 'CH', 'p1')
+        assert {k: float(der[f'kelpinh_{k}']) for k in ('w0', 'wp', 'x1', 'x2')} == pytest.approx(
+            dict(w0=float(w0), wp=float(wp), x1=np.degrees(float(x1)), x2=np.degrees(float(x2))), abs=1e-12)
+        assert np.all(np.isfinite(np.asarray(jax.grad(m.log_density)(jnp.asarray(x)))))
+    assert nvalid >= 5
+    # the usual parametrisation reports no mapped quantities
+    ds = _dataset(['kelp_inhomogeneous'])
+    m = ds.model()
+    pv = m.params(jnp.asarray(m.prior_set.sample(np.random.default_rng(0), 1)[0]))
+    assert not {'kelpinh_w0', 'kelpinh_x1'} & set(m.phase_curve_parameters(pv, 'CH', 'p1'))
+
+
+def test_kelp_inhomogeneous_kipping_prior_rules():
+    """A missing partner is asked for with a uniform [0, 1] suggestion; two parametrisations
+    of the albedos or of the band, or Kipping-style priors beyond [0, 1], are refused."""
+    def problems(**pri):
+        with pytest.raises(osiris.MissingPriorError) as err:
+            _quiet(osiris.load, priors=dict(_base(), **_nuisance(), **pri), **_data())
+        return err.value
+    err = problems(**{k: v for k, v in KIPPING.items() if k not in ('wb_p1', 'y1_p1')})
+    assert err.missing['wb_p1'][1] == ('uniform', [0., 1.]) and err.missing['y1_p1'][1] == ('uniform', [0., 1.])
+    assert 'w0_p1' not in err.missing and 'x1_p1' not in err.missing
+    err = problems(**KIPPING, w0_p1=('uniform', [0., 1.]), wp_p1=('uniform', [0., 1.]))
+    assert any('wa_p1/wb_p1 and w0_p1/wp_p1' in p for p in err.problems)
+    err = problems(**KIPPING, x1prime_p1=('uniform', [-1., 0.]), x2prime_p1=('uniform', [0., 1.]))
+    assert any('y1_p1/y2_p1 and x1prime_p1/x2prime_p1' in p for p in err.problems)
+    err = problems(**dict(KIPPING, wa_p1=('uniform', [0., 2.]), y2_p1=('normal', [0.5, 0.1])))
+    assert sum('must lie in [0, 1]' in p for p in err.problems) == 2
+    # within [0, 1] is fine (e.g. a fixed value or a beta prior)
+    _quiet(osiris.load, priors=dict(_base(), **_nuisance(), **dict(KIPPING, wb_p1=('fixed', 0.),
+                                                                   y1_p1=('beta', [2., 2.]))), **_data()).model()
+
+
 def test_hu_is_not_combined_with_other_physical_models():
     """Hu et al.'s model has reflection and thermal emission: with another physical model
     for the same planet and instrument one would be counted twice (an error naming both);
