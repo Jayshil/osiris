@@ -46,7 +46,22 @@ parameter, and derived rows (kind `derived`):
 - map quantities: hot-spot position, dayside and nightside flux ({doc}`06_eclipse_maps`);
 - transit times of TTV fits ({doc}`10_ttvs_and_functions`).
 
-It is saved as `summary.ecsv` in the output folder (`summary(save=False)` does not save).
+It is saved as `summary.ecsv` in the output folder (`summary(save=False)` does not save),
+and the posterior draws of its derived rows as `derived_samples.npz`, in the summary's
+units:
+
+```python
+d = np.load('my_fit/derived_samples.npz')
+depth = d['depth_p1_ppm']                     # one value per posterior draw
+post = results.posteriors['posterior_samples']
+b = post['b_p1']                              # the same draws, in the same order
+fday = d['fday_p1_MIRI_ppm']                  # physical phase curves and maps: a subset of the draws,
+b_fday = b[d['index__fday_p1_MIRI_ppm']]      # at the positions index__<name>
+```
+
+A quantity without an `index__<name>` has one value per posterior draw, in the order of
+`results.posteriors['posterior_samples']`. Physical phase curves use 4000 draws and maps
+use 2000; when the fit has more draws than that, the file also stores `index__<name>`.
 The evidence of a nested-sampling or SMC fit is in `results.results.lnZ` and
 `results.results.lnZerr`, and in `results.posteriors`.
 

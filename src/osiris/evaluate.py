@@ -78,13 +78,19 @@ class JaxEvaluator:
         i = self._index.get(name)
         return None if i is None else np.asarray(i)
 
+    def draw_index(self, nsamples=1000):
+        """Positions of the :meth:`draws` among the posterior draws
+        (:meth:`osiris.results.JaxResults.flat`), or None when they are all of them."""
+        n = self.results.nkept
+        if nsamples is None or nsamples >= n:
+            return None
+        return np.sort(np.random.default_rng(self.seed).choice(n, int(nsamples), replace=False))
+
     def draws(self, nsamples=1000):
         """``(n, ndim)`` posterior draws (all of them if ``nsamples`` is None or larger)."""
         x = self.results.flat()[0]
-        if nsamples is None or nsamples >= len(x):
-            return x
-        idx = np.random.default_rng(self.seed).choice(len(x), int(nsamples), replace=False)
-        return x[np.sort(idx)]
+        idx = self.draw_index(nsamples)
+        return x if idx is None else x[idx]
 
     def _chunk(self, name):
         d, cfg = self.model.data[name], self.model.config[name]

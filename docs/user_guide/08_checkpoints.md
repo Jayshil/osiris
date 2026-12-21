@@ -12,6 +12,7 @@ With `out_folder`, `load` writes the inputs there in juliet's formats
 | `posteriors.npz` | the draws and their log-likelihoods |
 | `posteriors.txt` | juliet's `posteriors.dat` table |
 | `summary.ecsv`, `sampler_diagnostics.ecsv` | the summary and convergence tables |
+| `derived_samples.npz` | the draws of the summary's derived rows |
 | `noise.ecsv`, `rv_noise.ecsv`, `model_comparison.json` | when you call those methods |
 | `checkpoint.pkl` | while a run is unfinished |
 | figures | when plots are saved |

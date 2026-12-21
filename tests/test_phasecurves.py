@@ -1028,6 +1028,18 @@ def test_fit_summary_and_reload(tmp_path):
     assert {'pcoffset_p1_CH_deg', 'pcoffmin_p1_CH_deg', 'lambert_Ab_p1_CH'} <= rows
     s = res.phase_curve_samples('p1', 'CH', nsamples=50)
     assert s['flux'].shape == (720, 50) and np.all(s['fmax'] >= s['fday'])
+    # derived_samples.npz: the draws of the derived rows; a subset of the draws has its index
+    with np.load(tmp_path / 'fit' / 'derived_samples.npz') as f:
+        der = {k: f[k] for k in f.files}
+    for r in tab[tab['kind'] == 'derived']:
+        assert np.isclose(np.median(der[r['name']]), r['median'], rtol=1e-12, atol=0.)
+    idx = res.evaluator.draw_index(50)
+    assert idx.shape == (50,) and np.all(np.diff(idx) > 0) and res.evaluator.draw_index(None) is None
+    np.testing.assert_array_equal(res.evaluator.draws(50), res.results.flat()[0][idx])
+    n = res.results.nkept
+    sub = res._phase_curve_draws(nsamples=n // 2)
+    assert all(len(r) == 3 and np.size(r[1]) == n // 2 and r[2].shape == (n // 2,) for r in sub)
+    np.testing.assert_allclose(sub[0][1], res.phase_curve_samples('p1', 'CH', nsamples=n // 2)['fday'] * 1e6)
     back = _quiet(osiris.fit.load, str(tmp_path / 'fit'))
     assert set(back.dataset.filters) == {'CH'}
     np.testing.assert_array_equal(back.dataset.filters['CH'][0], _filter()[0])

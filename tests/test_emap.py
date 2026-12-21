@@ -554,6 +554,10 @@ def test_map_fit_reload_summary_plots_and_comparison(tmp_path):
     s = fit.summary()
     row = {r['name']: r for r in s}
     assert 'hotspot_lon_p1_deg' in row and 'fday_p1_ppm' in row
+    with np.load(tmp_path / 'f' / 'derived_samples.npz') as f:
+        der = {k: f[k] for k in f.files}
+    for r in s[s['kind'] == 'derived']:
+        assert np.isclose(np.median(der[r['name']]), r['median'], rtol=1e-12, atol=0.)
     # the eclipse alone constrains the dayside longitude structure
     assert abs(row['hotspot_lon_p1_deg']['median'] - lon0) < 4 * max(row['hotspot_lon_p1_deg']['err_plus'], 2.)
     re = osiris.fit.load(str(tmp_path / 'f'))

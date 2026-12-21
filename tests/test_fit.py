@@ -712,6 +712,15 @@ def test_fit_recovers_and_reloads(tmp_path, monkeypatch, sampler):
     tab = res.summary()
     _within(tab, truth)
     assert tab.meta['sampler'] == name and os.path.isfile(tmp_path / 'summary.ecsv')
+    # the draws of every derived row, aligned with the posterior draws
+    with np.load(tmp_path / 'derived_samples.npz') as f:
+        der = {k: f[k] for k in f.files}
+    assert set(der) == set(tab['name'][tab['kind'] == 'derived']) and der
+    for r in tab[tab['kind'] == 'derived']:
+        assert np.isclose(np.median(der[r['name']]), r['median'], rtol=1e-12, atol=0.)
+    post = res.posteriors['posterior_samples']
+    p = next(k for k in post if k.split('_')[0] == 'p')
+    np.testing.assert_allclose(der['depth_' + p[2:] + '_ppm'], post[p] ** 2 * 1e6, rtol=1e-12)
     rec = json.load(open(tmp_path / 'fit.json'))
     assert rec['sampler'] == name and rec['lc']['B']['n_fit'] == 250
     # juliet-style text files: every prior; medians and 68% intervals as in the summary

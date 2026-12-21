@@ -16,7 +16,8 @@ Files in ``out_folder`` (:data:`OSIRIS_FILES`): the inputs as juliet text
 record and fingerprint of the fit), ``inputs.npz`` and ``priors.json`` (the
 exact inputs, read by :meth:`fit.load`), ``posteriors.npz`` (the draws),
 ``posteriors.txt`` (juliet's ``posteriors.dat`` table),
-``sampler_diagnostics.ecsv``, ``summary.ecsv``, and while a run is unfinished
+``sampler_diagnostics.ecsv``, ``summary.ecsv``, ``derived_samples.npz`` (the draws
+of the derived rows of the summary), and while a run is unfinished
 ``checkpoint.pkl``.
 
 Ported from jstark ``jstark/fitting/fit.py`` (``BroadbandFit``, commit 4b13bd2).
@@ -40,7 +41,9 @@ __all__ = ['fit', 'OSIRIS_FILES', 'osiris_files']
 OSIRIS_FILES = tuple(INPUT_FILES.values()) + (
     'fit.json', 'inputs.npz', 'priors.json', 'posteriors.npz', 'posteriors.txt',
     'sampler_diagnostics.ecsv', 'summary.ecsv', 'noise.ecsv', 'rv_noise.ecsv', 'checkpoint.pkl',
-    'checkpoint.pkl.tmp', 'model_comparison.json', 'residuals.npz')
+    'checkpoint.pkl.tmp', 'model_comparison.json', 'residuals.npz', 'derived_samples.npz')
+#: draws of the derived quantities of :meth:`fit.summary`
+DERIVED_FILE = 'derived_samples.npz'
 RECORD = 'fit.json'
 #: fit options that change the model (juliet's)
 MODEL_OPTIONS = ('light_travel_delay', 'stellar_radius', 'ecclim', 'pl', 'pu', 'ta')
@@ -439,7 +442,7 @@ class fit(MapFit):
 
         Derived: transit times of ``dt_`` TTV priors, period and time of transit of
         ``T_`` TTV priors, transit depth ``(Rp/R*)^2`` and eclipse depth (ppm), for
-        catwoman radii the limb depths and their difference (:meth:`_catwoman_rows`), ``a/R*``
+        catwoman radii the limb depths and their difference (:meth:`_catwoman_draws`), ``a/R*``
         from ``rho``, the inclination, eccentricity and omega from other
         parametrisations, and for a Cowan & Agol phase curve the nightside
         flux, maximum, minimum and peak-to-peak amplitude (ppm) and the phase
@@ -448,6 +451,13 @@ class fit(MapFit):
         and instrument, with the dayside flux and the quantities of each model
         (albedos, phase integrals, ...; :meth:`phase_curve_samples`). Saved to
         ``<out_folder>/summary.ecsv``.
+
+        The draws of the derived rows are saved to ``<out_folder>/derived_samples.npz``:
+        an array per row name, in the units of the summary. Each is aligned with the
+        posterior draws (``posteriors['posterior_samples']``, the kept draws of
+        :meth:`osiris.results.JaxResults.flat`) or, for the quantities computed on a
+        subset of them (physical phase curves, maps), comes with ``index__<name>``: the
+        positions of its draws among the posterior draws.
         """
         from astropy.table import Table
         post = self.posteriors['posterior_samples']
@@ -457,11 +467,23 @@ class fit(MapFit):
             lo, md, hi = np.percentile(v, [15.865, 50., 84.135])
             return md, hi - md, md - lo
 
+        samples, index = {}, {}               # the draws of the derived rows
+
+        def add(name, v, idx=None):
+            v = np.asarray(v, float)
+            rows.append((name, *q(v), 'derived'))
+            samples[name] = v
+            if idx is not None:
+                index[f'index__{name}'] = idx
+
         derived = self._derived_names()
         for k, v in post.items():
             if k in ('unnamed', 'loglike'):
                 continue
-            rows.append((k, *q(np.asarray(v)), 'derived' if k in derived else 'fitted'))
+            if k in derived:
+                add(k, v)
+            else:
+                rows.append((k, *q(np.asarray(v)), 'fitted'))
         for k, p in self.priors.items():
             if str(p['distribution']).lower() == 'fixed' and k not in post:
                 rows.append((k, float(np.atleast_1d(p['hyperparameters'])[0]), 0., 0., 'fixed'))
@@ -471,29 +493,29 @@ class fit(MapFit):
         for k in list(post):
             parts = k.split('_')
             if parts[0] == 'p':
-                rows.append(('depth_' + '_'.join(parts[1:]) + '_ppm',
-                             *q(np.asarray(post[k]) ** 2 * 1e6), 'derived'))
+                add('depth_' + '_'.join(parts[1:]) + '_ppm', np.asarray(post[k]) ** 2 * 1e6)
             if parts[0] == 'fp':
-                rows.append((k + '_ppm', *q(np.asarray(post[k]) * 1e6), 'derived'))
-        rows += self._catwoman_rows(q)
+                add(k + '_ppm', np.asarray(post[k]) * 1e6)
+        for row in self._catwoman_draws():
+            add(*row)
         for pl in planets:
             per, rho = self.values(f'P_{pl}'), self.values('rho')
             a = self.values(f'a_{pl}')
             if a is None and rho is not None and per is not None:
                 a = rho_to_ar(rho, per)
                 if np.size(a) > 1:
-                    rows.append((f'a_{pl}', *q(a), 'derived'))
+                    add(f'a_{pl}', a)
             b = self.values(f'b_{pl}')
             if a is not None and b is not None and (np.size(a) > 1 or np.size(b) > 1):
                 ecc, om = self._eccentricity(pl)
                 inc = b_to_inc(b, a, ecc=0. if ecc is None else ecc, omega=90. if om is None else om)
-                rows.append((f'inc_{pl}', *q(inc), 'derived'))
+                add(f'inc_{pl}', inc)
             if self.values(f'ecc_{pl}') is None:
                 for k, v in zip(('ecc', 'omega'), self._eccentricity(pl)):
                     if np.size(v) > 1:
-                        rows.append((f'{k}_{pl}', *q(v), 'derived'))
-        rows += self._phase_curve_rows(q)
-        rows += self._map_rows()
+                        add(f'{k}_{pl}', v)
+        for row in self._phase_curve_draws() + self._map_draws():
+            add(*row)
         tab = Table(rows=rows, names=('name', 'median', 'err_plus', 'err_minus', 'kind'),
                     dtype=(str, float, float, float, str))
         if self.results.lnZ is not None:
@@ -503,10 +525,11 @@ class fit(MapFit):
             tab.meta['positive_kept'] = self.results.nkept / self.results.keep.size
         if save and self.out_folder is not None:
             tab.write(os.path.join(self.out_folder, 'summary.ecsv'), overwrite=True)
+            np.savez(os.path.join(self.out_folder, DERIVED_FILE), **samples, **index)
         return tab
 
-    def _catwoman_rows(self, q):
-        """Derived rows of catwoman radii ``p1_<sfx>``, ``p2_<sfx>`` (Espinoza & Jones 2021):
+    def _catwoman_draws(self):
+        """Derived ``(name, draws)`` of catwoman radii ``p1_<sfx>``, ``p2_<sfx>`` (Espinoza & Jones 2021):
         the depth of each limb ``depth1/2 = p1^2/2, p2^2/2``, the total (area-equivalent)
         depth ``depth = depth1 + depth2``, ``ddepth = depth2 - depth1`` (their Delta delta:
         morning minus evening limb for phi = 90) in ppm, and ``dp = p1 - p2``."""
@@ -523,11 +546,9 @@ class fit(MapFit):
             n = max(np.size(p1), np.size(p2))
             p1, p2 = np.broadcast_to(p1, (n,)), np.broadcast_to(p2, (n,))
             d1, d2 = 0.5 * p1 ** 2 * 1e6, 0.5 * p2 ** 2 * 1e6
-            rows += [(f'depth_{sfx}_ppm', *q(d1 + d2), 'derived'),
-                     (f'depth1_{sfx}_ppm', *q(d1), 'derived'),
-                     (f'depth2_{sfx}_ppm', *q(d2), 'derived'),
-                     (f'ddepth_{sfx}_ppm', *q(d2 - d1), 'derived'),
-                     (f'dp_{sfx}', *q(p1 - p2), 'derived')]
+            rows += [(f'depth_{sfx}_ppm', d1 + d2), (f'depth1_{sfx}_ppm', d1),
+                     (f'depth2_{sfx}_ppm', d2), (f'ddepth_{sfx}_ppm', d2 - d1),
+                     (f'dp_{sfx}', p1 - p2)]
         return rows
 
     def _eccentricity(self, planet):
@@ -577,7 +598,9 @@ class fit(MapFit):
         out.update(der, phase=phase, flux=F)
         return out
 
-    def _phase_curve_rows(self, q):
+    def _phase_curve_draws(self, nsamples=4000):
+        """Derived ``(name, draws)`` of the Cowan & Agol phase curves (all draws) and
+        ``(name, draws, index)`` of the physical ones (``nsamples`` draws, at ``index``)."""
         rows = []
         names = set(self.posteriors['posterior_samples']) | set(self.priors)
         physical = {(pp['tag'], n) for n in self.model.names for pp in self.model.config[n]['planets']
@@ -589,20 +612,22 @@ class fit(MapFit):
             if pc is None or np.size(pc['fnight']) < 2:
                 continue
             for k, label in (('fnight', 'fnight'), ('fmax', 'fmax'), ('fmin', 'fmin'), ('amp', 'pcamp')):
-                rows.append((f'{label}{sfx}_ppm', *q(pc[k] * 1e6), 'derived'))
-            rows.append((f'pcoffset{sfx}_deg', *q(pc['offset']), 'derived'))
-            rows.append((f'pcoffmin{sfx}_deg', *q(pc['offset_min']), 'derived'))
+                rows.append((f'{label}{sfx}_ppm', pc[k] * 1e6))
+            rows.append((f'pcoffset{sfx}_deg', pc['offset']))
+            rows.append((f'pcoffmin{sfx}_deg', pc['offset_min']))
+        idx = self.evaluator.draw_index(nsamples) if physical else None
         for tag, n in sorted(physical, key=lambda x: (self.model.names.index(x[1]), x[0])):
-            pc = self.phase_curve_samples(tag, n)
+            pc = self.phase_curve_samples(tag, n, nsamples=nsamples)
             sfx = f'_{tag}_{n}'
             for k, label in (('fday', 'fday'), ('fnight', 'fnight'), ('fmax', 'fmax'), ('fmin', 'fmin'),
                              ('amp', 'pcamp')):
-                rows.append((f'{label}{sfx}_ppm', *q(pc[k] * 1e6), 'derived'))
-            rows.append((f'pcoffset{sfx}_deg', *q(pc['offset']), 'derived'))
-            rows.append((f'pcoffmin{sfx}_deg', *q(pc['offset_min']), 'derived'))
+                rows.append((f'{label}{sfx}_ppm', pc[k] * 1e6, idx))
+            rows.append((f'pcoffset{sfx}_deg', pc['offset'], idx))
+            rows.append((f'pcoffmin{sfx}_deg', pc['offset_min'], idx))
             for k in sorted(self.model.phase_curve_parameters(
                     self.evaluator.median_params(), n, tag)):
-                rows.append((f'{k}{sfx}' + ('_deg' if k.startswith(('hu_xi', 'kelpinh_x')) else ''), *q(pc[k]), 'derived'))
+                rows.append((f'{k}{sfx}' + ('_deg' if k.startswith(('hu_xi', 'kelpinh_x')) else ''),
+                             pc[k], idx))
         return rows
 
     def planet_map(self, planet='p1', instrument=None, nsamples=2000, step=2.):
@@ -616,10 +641,13 @@ class fit(MapFit):
                                                    nsamples=nsamples, step=step)
         return self._map_cache[1][key]
 
-    def _map_rows(self):
+    def _map_draws(self, nsamples=2000):
+        """Derived ``(name, draws, index)`` of the planet maps (``nsamples`` draws, at
+        ``index``), in the units of :meth:`osiris.maps.MapPosterior.summary`."""
         rows = []
+        idx = self.evaluator.draw_index(nsamples) if self.planet_maps else None
         for pl in sorted(self.planet_maps):
-            s = self.planet_map(pl).summary()
+            s = self.planet_map(pl, nsamples=nsamples).quantities
             for k, label, unit in (('fday', 'fday', 'ppm'), ('fnight', 'fnight', 'ppm'),
                                    ('fmax', 'fmax', 'ppm'), ('fmin', 'fmin', 'ppm'),
                                    ('amp', 'pcamp', 'ppm'), ('offset', 'pcoffset', 'deg'),
@@ -627,7 +655,8 @@ class fit(MapFit):
                                    ('hotspot_lat', 'hotspot_lat', 'deg'),
                                    ('hotspot_lonmean', 'hotspot_lonmean', 'deg'),
                                    ('map_min', 'map_min', 'ppm'), ('map_negfrac', 'map_negfrac', '')):
-                rows.append((f'{label}_{pl}' + (f'_{unit}' if unit else ''), *s[k], 'derived'))
+                rows.append((f'{label}_{pl}' + (f'_{unit}' if unit else ''),
+                             np.asarray(s[k]) * (1e6 if unit == 'ppm' else 1.), idx))
         return rows
 
     def plots(self, N=1000):

@@ -1328,3 +1328,17 @@ below 0.01 / number of parameters; at least 3 divergences), and the warning give
 per chain, those parameters (with the jitter advice for `sigma_w`), and a `target_accept`
 above the one used (0.95, then 0.99; at 0.99, reparametrise). On the WASP-18 fit it names
 `sigma_w_TESS96` (11 of 13). Test `test_divergence_warning_names_parameters_and_the_target_accept_used`.
+
+### 3.18 Draws of the derived quantities (2026-12-21)
+
+`summary()` saved only the median and 68% interval of its derived rows. It now also writes
+`derived_samples.npz` (in `OSIRIS_FILES`): one array per derived row, in the summary's
+units. The arrays without an index are aligned with `posteriors['posterior_samples']` (the
+kept draws of `JaxResults.flat`). Physical phase curves (4000 draws) and maps (2000) use a
+subset of the draws: the file then stores `index__<name>`, their positions among the
+posterior draws, from the new `JaxEvaluator.draw_index` (the same seeded choice as `draws`).
+The row helpers return draws instead of rows (`_catwoman_draws`, `_phase_curve_draws`,
+`_map_draws`), and `summary` takes the quantiles; the map rows use
+`MapPosterior.quantities` (same percentiles as `MapPosterior.summary`). Tests in
+`test_fit_recovers_and_reloads`, the phase-curve `test_fit_summary_and_reload` and the emap
+fit test: every derived row's median equals the median of its saved draws.
