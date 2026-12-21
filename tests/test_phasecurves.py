@@ -295,6 +295,112 @@ def test_hu_cloud_level():
         assert np.isfinite(float(g))
 
 
+def test_hu_cloud_reflection_of_two_strips():
+    """Any two cloud strips against quadrature; the band of hu_reflection_phase is the
+    special case; the whole dayside is the Lambert sphere (q' = 3/2), nothing is 0."""
+    from scipy.integrate import quad
+    h = np.pi / 2
+
+    def brute(a, c):
+        lo, hi = max(-h, -h - a), min(h, h - a)
+        tot = 0.
+        for l, u in ((c[0], c[1]), (c[2], c[3])):
+            l2, u2 = max(l, lo), min(u, hi)
+            if u2 > l2:
+                tot += quad(lambda x: np.cos(x) * np.cos(x + a), l2, u2, epsabs=1e-14)[0]
+        return 2. / np.pi * tot
+
+    al = np.linspace(-np.pi, np.pi, 151)
+    for c in ((-1.4, -0.6, 1.0, 1.5), (-1.55, -1.5, -0.3, 0.9), (-0.2, 0.4, 0.4, 0.4)):
+        m = np.asarray(pc.hu_cloud_reflection(jnp.asarray(al), jnp.asarray(c)))
+        np.testing.assert_allclose(m, [brute(a, c) for a in al], atol=1e-14)
+        q = quad(lambda a: brute(a, c) * abs(np.sin(a)), -np.pi, np.pi, limit=200, points=[0.])[0]
+        assert float(pc.hu_cloud_phase_integral(jnp.asarray(c))) == pytest.approx(q, abs=1e-8)
+    for x1, x2 in ((-0.3, 0.8), (0.2, 0.2)):
+        np.testing.assert_array_equal(np.asarray(pc.hu_reflection_phase(jnp.asarray(al), x1, x2)),
+                                      np.asarray(pc.hu_cloud_reflection(jnp.asarray(al), pc.hu_band_intervals(x1, x2))))
+    lam = pc.lambert_phase_function(jnp.abs(jnp.sin(al)), jnp.cos(al))
+    np.testing.assert_allclose(np.asarray(pc.hu_cloud_reflection(jnp.asarray(al), jnp.asarray([-h, h, h, h]))),
+                               np.asarray(lam), atol=1e-15)
+    assert float(pc.hu_cloud_phase_integral(jnp.asarray([-h, 0.3, 0.3, h]))) == pytest.approx(1.5, abs=1e-12)
+    assert float(pc.hu_cloud_phase_integral(jnp.zeros(4))) == 0.
+
+
+def _cold_runs(P, T0, tcond):
+    """The cold dayside runs of a profile on its grid: [(first, last) node longitude]."""
+    xi = -np.pi / 2 + 2. * np.pi / 1024 * np.arange(513)
+    cold = T0 * np.asarray(P)[256:769] <= tcond
+    runs, start = [], None
+    for x, c in zip(xi, cold):
+        if c and start is None:
+            start = x
+        if not c and start is not None:
+            runs.append((start, prev))
+            start = None
+        prev = x
+    if start is not None:
+        runs.append((start, prev))
+    return runs
+
+
+@pytest.mark.parametrize('eps', [-55., -3., 1., 3., 15., 55., 300.])
+def test_hu_cloud_intervals(eps):
+    """The cloud intervals are the cold dayside to within a grid cell, for all levels
+    (at most two strips: also the one inside the morning terminator, beyond a clear strip
+    there); the clear band of hu_boundaries is the one around the hottest point."""
+    P = pc.hu_profile(jnp.asarray(eps))
+    h, cell = np.pi / 2, 2. * np.pi / 1024
+    lo, hi = float(pc.hu_cloud_level(P, 0.)), float(pc.hu_cloud_level(P, 1.))
+    for u in np.r_[np.linspace(-0.05, 1.05, 88), 0.003, 0.01]:     # (not a node exactly at the level)
+        lev = lo + u * (hi - lo)
+        runs = _cold_runs(P, 1., lev)
+        assert len(runs) <= 2
+        c = np.asarray(pc.hu_cloud_intervals(P, 1., lev))
+        got = [(c[0], c[1]), (c[2], c[3])]
+        got = [g for g in got if g[1] > g[0]]
+        assert len(got) == len(runs), (u, runs, c)
+        for (s, e), (r0, r1) in zip(got, runs):
+            assert (s == -h if r0 == -h else r0 - cell < s <= r0), (u, s, r0)
+            assert (e == h if r1 == h else r1 <= e < r1 + cell), (u, e, r1)
+        x1, x2 = (float(v) for v in pc.hu_boundaries(P, 1., lev))
+        xi = -h + cell * np.arange(513)
+        if not runs or runs == [(-h, h)]:
+            assert (x1, x2) == ((-h, h) if not runs else (0., 0.))
+            continue
+        top = xi[np.argmax(np.asarray(P)[256:769])]
+        assert x1 <= top <= x2
+        # the band is clear and bounded by cold (or a terminator)
+        for s, e in got:
+            assert e <= x1 + 1e-12 or s >= x2 - 1e-12
+
+
+@pytest.mark.parametrize('eps', [-55., -15., 3., 15., 55.])
+def test_hu_clouds_continuous_at_the_terminator_temperature(eps):
+    """tcond across the temperature of the morning terminator (eps > 0: west; eps < 0:
+    east), which is warmer than the dayside minimum next to it: a clear strip opens at
+    the terminator, and the reflection, q' and the band edge change continuously (they
+    jumped when the strip took the whole western cloud with it). Gradients are finite."""
+    P = pc.hu_profile(jnp.asarray(eps))
+    day = np.asarray(P)[256:769]
+    term = day[0] if eps > 0 else day[-1]
+    assert term > day.min() + 1e-4                   # the dayside minimum is inside
+    al = jnp.linspace(-np.pi, np.pi, 181)
+    out = []
+    for d in (-1e-9, 1e-9):
+        c = pc.hu_cloud_intervals(P, 1., term + d)
+        out.append((np.asarray(pc.hu_cloud_reflection(al, c)), float(pc.hu_cloud_phase_integral(c)),
+                    np.asarray(pc.hu_boundaries(P, 1., term + d))))
+    np.testing.assert_allclose(out[0][0], out[1][0], atol=1e-6)
+    assert out[0][1] == pytest.approx(out[1][1], abs=1e-6)
+    np.testing.assert_allclose(out[0][2], out[1][2], atol=1e-6)
+    # the old single band would have dropped the strip: a big jump
+    c = np.asarray(pc.hu_cloud_intervals(P, 1., term - 1e-9))
+    assert max(c[1] - c[0], c[3] - c[2]) > np.radians(5.)
+    for d in (-1e-4, 1e-4):
+        g = jax.grad(lambda t: pc.hu_cloud_phase_integral(pc.hu_cloud_intervals(P, 1., t)))(term + d)
+        assert np.isfinite(float(g)) and float(g) != 0.
+
+
 def test_hu_thermal_against_quadrature():
     """The thermal flux of Hu et al., as a fit computes it (on the phase grid, then
     interpolated), against scipy's adaptive quadrature over longitude (split at the
@@ -432,12 +538,12 @@ def _direct(kind, pv, alpha, model, cosi):
     if kind == 'hu':
         P = pc.hu_profile(pv['epsilon_p1'])
         T0e = pv['teff'] / np.sqrt(a) * (1. - pv['abond_p1']) ** 0.25
-        x1, x2 = pc.hu_boundaries(P, T0e, pv['tcond_p1'])
-        r0 = pv['abond_p1'] / (1. + 2. / 3. * pv['kappa_p1'] * pc.hu_phase_integral(x1, x2))
+        cl = pc.hu_cloud_intervals(P, T0e, pv['tcond_p1'])
+        r0 = pv['abond_p1'] / (1. + 2. / 3. * pv['kappa_p1'] * pc.hu_cloud_phase_integral(cl))
         r1 = pv['kappa_p1'] * r0
         lam = pc.lambert_phase_function(jnp.abs(jnp.sin(alpha)), jnp.cos(alpha))
         Fg = pc.hu_thermal_grid(P, pv['abond_p1'], pv['fgreen_p1'], pv['teff'], a, p, band)
-        return pc.periodic_interp(Fg, alpha) + 2. / 3. * pa2 * (r0 * lam + r1 * pc.hu_reflection_phase(alpha, x1, x2))
+        return pc.periodic_interp(Fg, alpha) + 2. / 3. * pa2 * (r0 * lam + r1 * pc.hu_cloud_reflection(alpha, cl))
 
 
 @pytest.mark.parametrize('kind', list(MODELS))
@@ -694,7 +800,8 @@ def _hu_direct(pv, alpha, band):
     P = pc.hu_profile(pv['epsilon_p1'])
     lev = pc.hu_cloud_level(P, pv['tcfrac_p1'])
     x1, x2 = pc.hu_boundaries(P, 1., lev)
-    qp = pc.hu_phase_integral(x1, x2)
+    cl = pc.hu_cloud_intervals(P, 1., lev)
+    qp = pc.hu_cloud_phase_integral(cl)
     if 'ra_p1' in pv:
         r0, r1 = pc.albedos_from_kipping(pv['ra_p1'], pv['rb_p1'])
         ab = r0 + 2. / 3. * r1 * qp
@@ -704,7 +811,7 @@ def _hu_direct(pv, alpha, band):
         r1 = pv['kappa_p1'] * r0
     lam = pc.lambert_phase_function(jnp.abs(jnp.sin(alpha)), jnp.cos(alpha))
     Fg = pc.hu_thermal_grid(P, ab, pv['fgreen_p1'], pv['teff'], a, p, band)
-    F = pc.periodic_interp(Fg, alpha) + 2. / 3. * (p / a) ** 2 * (r0 * lam + r1 * pc.hu_reflection_phase(alpha, x1, x2))
+    F = pc.periodic_interp(Fg, alpha) + 2. / 3. * (p / a) ** 2 * (r0 * lam + r1 * pc.hu_cloud_reflection(alpha, cl))
     tc = pv['teff'] / np.sqrt(a) * (1. - ab) ** 0.25 * lev
     return F, ab, r0, r1, x1, x2, tc
 

@@ -76,6 +76,21 @@ divergences and slow, long trajectories. Two options remove them:
   follows from the band: `A_B` can have several solutions, and `load` refuses
   `ra`, `rb` with `tcond`.
 
+The clouds cover the dayside where `T0 P(xi) < tcond`. That is usually the
+two terminators, but the dayside is coldest a little downwind of the morning
+terminator (2 degrees at |`epsilon`| = 1, 15-18 for |`epsilon`| of 15 or more): a `tcond`
+just below the temperature at the terminator leaves a clear strip there, with a
+cloud strip beyond it (`tcfrac` below 0.03-0.04 for `epsilon` of 15 or more). osiris
+keeps both strips (`osiris.models.phasecurves.hu_cloud_intervals`), so the model
+changes continuously with `tcond`; `hu_xi1_...`, `hu_xi2_...` are the edges of the
+clear band around the hottest point.
+
+`epsilon` sets the direction of the winds, and the model is singular at
+`epsilon = 0`, where the coolest dayside point moves from one terminator to the
+other: a prior that includes 0 gives divergences when trajectories cross it, even
+if the posterior is far from it. Give `epsilon` one sign (e.g. uniform from 1 to
+100 for eastward winds), and fit the other sign separately if needed.
+
 So Hu et al.'s model takes `abond` (no clouds), `abond`, `kappa`, `tcond`,
 `abond`, `kappa`, `tcfrac`, or `ra`, `rb`, `tcfrac`, each with `epsilon`,
 `fgreen` and `teff`. A uniform `tcfrac` and a uniform `tcond` are different

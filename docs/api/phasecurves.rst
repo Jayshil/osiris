@@ -17,6 +17,11 @@ fit switches them on through its priors; these are for using the models directly
 .. autofunction:: osiris.models.phasecurves.hu_reflection_phase
 .. autofunction:: osiris.models.phasecurves.hu_phase_integral
 .. autofunction:: osiris.models.phasecurves.hu_boundaries
+.. autofunction:: osiris.models.phasecurves.hu_cloud_level
+.. autofunction:: osiris.models.phasecurves.hu_cloud_intervals
+.. autofunction:: osiris.models.phasecurves.hu_cloud_reflection
+.. autofunction:: osiris.models.phasecurves.hu_cloud_phase_integral
+.. autofunction:: osiris.models.phasecurves.hu_band_intervals
 .. autofunction:: osiris.models.phasecurves.hu_thermal
 .. autofunction:: osiris.models.phasecurves.hu_thermal_grid
 .. autofunction:: osiris.models.phasecurves.periodic_interp

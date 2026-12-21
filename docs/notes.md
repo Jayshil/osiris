@@ -929,6 +929,14 @@ Code:
     A.1-A.8, closed form), `hu_phase_integral` (q' by Gauss-Legendre between
     kinks; 3/2 for an empty band), `hu_boundaries` (the dayside crossings of
     `T0 P(xi) = tcond`), `hu_thermal_grid` (its integral redone in 3.14).
+    The clouds are `hu_cloud_intervals` (up to two cold dayside strips, with
+    `hu_cloud_reflection` and `hu_cloud_phase_integral` linear in the region):
+    the dayside is coldest 2-18 degrees downwind of the morning terminator, so a
+    `tcond` between the temperatures there and at the terminator leaves a clear
+    strip at the terminator and a cloud strip inside. The single band used
+    before took the clear strip for the whole western side: the model jumped
+    there (25.8 in ln L for Kepler-7b at eps = 55, tcfrac = 0.0417).
+    `hu_boundaries` is now the clear band around the hottest point.
   - Hu et al. equations used: Eq. 3 (reflection), 4-7 (thermal), 10-11 and
     A.9-A.10 (`r0 = A_B / (1 + 2/3 kappa q')`, `r1 = kappa r0`, so the Bond
     albedo stays the parameter). **My reading, to confirm with the user:** the

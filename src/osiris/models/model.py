@@ -1183,23 +1183,25 @@ class JaxModel:
             valid = n['fgreen'] > 0.
             prof = _pcm.hu_profile(eps)
             clouds = 'tcond' in n or 'tcfrac' in n
-            xi1, xi2 = jnp.zeros(()), jnp.zeros(())
-            if 'tcfrac' in n:          # the band from the profile alone: tcond within the dayside range
+            # the cloudy dayside (intervals of hu_cloud_intervals) and the clear band around
+            # the hottest point (xi1, xi2); without clouds r1 = 0
+            cl, xi1, xi2 = jnp.zeros(4), jnp.zeros(()), jnp.zeros(())
+            if 'tcfrac' in n:          # the clouds from the profile alone: tcond within the dayside range
                 level = _pcm.hu_cloud_level(prof, n['tcfrac'])
-                xi1, xi2 = _pcm.hu_boundaries(prof, 1., level)
+                cl, xi1, xi2 = _pcm._hu_dayside(prof, 1., level)
                 valid = valid & (n['tcfrac'] >= 0.) & (n['tcfrac'] <= 1.)
             if 'ra' in n:              # the reflectivities (r0 + r1 <= 1), and A_B from them (Eq. 11)
                 r0, r1 = _pcm.albedos_from_kipping(n['ra'], n['rb'])
-                ab = r0 + 2. / 3. * r1 * _pcm.hu_phase_integral(xi1, xi2)
+                ab = r0 + 2. / 3. * r1 * _pcm.hu_cloud_phase_integral(cl)
                 valid = valid & (n['ra'] >= 0.) & (n['ra'] <= 1.) & (n['rb'] >= 0.) & (n['rb'] <= 1.)
             else:
                 ab = n['abond']
                 r0, r1 = ab, 0. * ab
             T0 = n['teff'] / jnp.sqrt(a) * (1. - jnp.clip(ab, 0., 1.)) ** 0.25
             if 'tcond' in n:
-                xi1, xi2 = _pcm.hu_boundaries(prof, T0, n['tcond'])
+                cl, xi1, xi2 = _pcm._hu_dayside(prof, T0, n['tcond'])
             if clouds and 'ra' not in n:
-                qp = _pcm.hu_phase_integral(xi1, xi2)
+                qp = _pcm.hu_cloud_phase_integral(cl)
                 r0 = ab / (1. + 2. / 3. * n['kappa'] * qp)
                 r1 = n['kappa'] * r0
                 valid = valid & (n['kappa'] >= 0.) & (r0 + r1 <= 1.)
@@ -1207,9 +1209,9 @@ class JaxModel:
             if alpha is not None:
                 Fg = _pcm.hu_thermal_grid(prof, jnp.clip(ab, 0., 1.), n['fgreen'], n['teff'], a,
                                           jnp.abs(p), band)
-                flux = _pcm.periodic_interp(Fg, alpha) + self._hu_reflected(alpha, r0, r1, xi1, xi2, pa2)
+                flux = _pcm.periodic_interp(Fg, alpha) + self._hu_reflected(alpha, r0, r1, cl, pa2)
             else:
-                ag = 2. / 3. * (r0 + r1 * _pcm.hu_reflection_phase(jnp.zeros(()), xi1, xi2))
+                ag = 2. / 3. * (r0 + r1 * _pcm.hu_cloud_reflection(jnp.zeros(()), cl))
                 der = dict(Ag=ag)
                 if clouds:                  # the clouds' band and reflectivities
                     der.update(r0=r0, r1=r1, xi1=jnp.degrees(xi1), xi2=jnp.degrees(xi2))
@@ -1222,7 +1224,7 @@ class JaxModel:
             xi1, xi2 = jnp.radians(n['xi1']), jnp.radians(n['xi2'])
             valid = (r0 >= 0.) & (r1 >= 0.) & (r0 + r1 <= 1.) & (xi1 <= xi2)
             if alpha is not None:
-                flux = self._hu_reflected(alpha, r0, r1, xi1, xi2, pa2)
+                flux = self._hu_reflected(alpha, r0, r1, _pcm.hu_band_intervals(xi1, xi2), pa2)
             else:
                 qp = _pcm.hu_phase_integral(xi1, xi2)
                 ag = 2. / 3. * (r0 + r1 * _pcm.hu_reflection_phase(jnp.zeros(()), xi1, xi2))
@@ -1230,10 +1232,11 @@ class JaxModel:
         return flux, valid, der
 
     @staticmethod
-    def _hu_reflected(alpha, r0, r1, xi1, xi2, pa2):
-        """Hu et al. (2015) Eq. (3): ``(2/3) (Rp/a)^2 [r0 Phi_L(alpha) + r1 Phi'(alpha)]``."""
+    def _hu_reflected(alpha, r0, r1, cl, pa2):
+        """Hu et al. (2015) Eq. (3): ``(2/3) (Rp/a)^2 [r0 Phi_L(alpha) + r1 Phi'(alpha)]``, with
+        ``Phi'`` over the bright (cloudy) intervals ``cl`` (:func:`hu_cloud_reflection`)."""
         lam = _pcm.lambert_phase_function(jnp.abs(jnp.sin(alpha)), jnp.cos(alpha))
-        return 2. / 3. * pa2 * (r0 * lam + r1 * _pcm.hu_reflection_phase(alpha, xi1, xi2))
+        return 2. / 3. * pa2 * (r0 * lam + r1 * _pcm.hu_cloud_reflection(alpha, cl))
 
     def _map_penalty(self, pv):
         """Soft positivity of maps with ``positive='grid'``: ``-1/2 sum (v / 1 ppm)^2`` over the

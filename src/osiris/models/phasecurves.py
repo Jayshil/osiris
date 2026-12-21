@@ -17,7 +17,9 @@ the substellar point shows up before the eclipse.
   the temperature map of Morris et al. 2022 integrated over the band).
 * :func:`hu_reflection_phase`, :func:`hu_thermal_grid`, :func:`hu_boundaries`: Hu
   et al. (2015): a Lambert sphere with a darker longitude band, and the
-  Cowan & Agol (2011) rotating photosphere for the thermal emission.
+  Cowan & Agol (2011) rotating photosphere for the thermal emission;
+  :func:`hu_cloud_intervals`, :func:`hu_cloud_reflection` and
+  :func:`hu_cloud_phase_integral` for the clouds that follow its temperatures.
 
 Differences from kelp (whose code these functions follow):
 
@@ -52,6 +54,7 @@ __all__ = ['phase_angle', 'lambertian', 'lambert_phase_function', 'homogeneous_r
            'ag_from_g', 'integral_phase',
            'albedos_from_kipping', 'longitudes_from_kipping', 'band_planck_table', 'band_planck', 'kelp_thermal_grid', 'periodic_interp',
            'hu_reflection_phase', 'hu_phase_integral', 'hu_profile', 'hu_boundaries', 'hu_cloud_level',
+           'hu_cloud_intervals', 'hu_cloud_reflection', 'hu_cloud_phase_integral', 'hu_band_intervals',
            'hu_thermal', 'hu_thermal_grid', 'PHASE_GRID', 'H_PLANCK', 'C_LIGHT', 'K_BOLTZMANN']
 
 H_PLANCK = 6.62607015e-34     # J s (exact, SI 2019)
@@ -467,11 +470,21 @@ def kelp_thermal_grid(hotspot_offset, omega_drag, alpha, c11, teff, a, p, fprime
 # ----------------------------------------------------------------------
 # Hu et al. (2015)
 # ----------------------------------------------------------------------
-def hu_reflection_phase(alpha, xi1, xi2):
+def hu_band_intervals(xi1, xi2):
+    """The bright longitudes outside the darker band ``[xi1, xi2]`` (radians) as the
+    intervals ``(s1, e1, s2, e2) = (-pi/2, xi1, xi2, pi/2)`` of
+    :func:`hu_cloud_reflection`."""
+    h = 0.5 * jnp.pi
+    return jnp.stack(jnp.broadcast_arrays(-h, xi1, xi2, h))
+
+
+def hu_cloud_reflection(alpha, c):
     """Phase function of the extra reflectivity of Hu et al. (2015) Eq. (A.1)-(A.8):
     ``(2/pi) int cos(xi) cos(xi + alpha) d xi`` over the visible, lit local longitudes
-    ``xi`` outside the darker band ``[xi1, xi2]`` (radians). Equal to the Lambert phase
-    function when the band is empty."""
+    ``xi`` in the intervals ``c = (s1, e1, s2, e2)`` (radians, ``[s1, e1]`` and ``[s2, e2]``
+    within ``[-pi/2, pi/2]``; ``s = e``: an empty one), e.g. from
+    :func:`hu_cloud_intervals`. The integral is linear in the region, so any two strips
+    are exact; the whole dayside gives the Lambert phase function."""
     h = 0.5 * jnp.pi
     lo_v, hi_v = -h - alpha, h - alpha
     ca = jnp.cos(alpha)
@@ -484,22 +497,37 @@ def hu_reflection_phase(alpha, xi1, xi2):
         hi = jnp.maximum(jnp.minimum(hi, hi_v), lo)
         return G(hi) - G(lo)
 
-    return 2. / jnp.pi * (seg(-h, xi1) + seg(xi2, h))
+    return 2. / jnp.pi * (seg(c[0], c[1]) + seg(c[2], c[3]))
+
+
+def hu_cloud_phase_integral(c, nodes=12):
+    """``q' = int_{-pi}^{pi} Phi'(alpha) |sin alpha| d alpha`` (Hu et al. 2015 Eq. A.9) of
+    :func:`hu_cloud_reflection` for the intervals ``c`` (3/2 for the whole dayside):
+    Gauss-Legendre on each smooth piece."""
+    c = jnp.asarray(c)
+    h = 0.5 * jnp.pi
+    # kinks: where an interval edge meets a visibility limit, and of |sin alpha|
+    br = jnp.clip(jnp.concatenate([-h - c, h - c]), -jnp.pi, jnp.pi)
+    br = jnp.sort(jnp.concatenate([br, jnp.array([-jnp.pi, 0., jnp.pi])]))
+    x, w = np.polynomial.legendre.leggauss(nodes)
+    lo, hi = br[:-1, None], br[1:, None]
+    a = lo + (hi - lo) * 0.5 * (jnp.asarray(x) + 1.)
+    wa = (hi - lo) * 0.5 * jnp.asarray(w)
+    return jnp.sum(wa * hu_cloud_reflection(a, c) * jnp.abs(jnp.sin(a)))
+
+
+def hu_reflection_phase(alpha, xi1, xi2):
+    """Phase function of the extra reflectivity of Hu et al. (2015) Eq. (A.1)-(A.8):
+    ``(2/pi) int cos(xi) cos(xi + alpha) d xi`` over the visible, lit local longitudes
+    ``xi`` outside the darker band ``[xi1, xi2]`` (radians). Equal to the Lambert phase
+    function when the band is empty."""
+    return hu_cloud_reflection(alpha, hu_band_intervals(xi1, xi2))
 
 
 def hu_phase_integral(xi1, xi2, nodes=12):
     """``q'(xi1, xi2) = int_{-pi}^{pi} Phi'(alpha) |sin alpha| d alpha`` (Hu et al. 2015
     Eq. A.9; 3/2 for an empty band): Gauss-Legendre on each smooth piece."""
-    h = 0.5 * jnp.pi
-    # kinks: where a band edge meets a visibility limit, and of |sin alpha|
-    br = jnp.clip(jnp.stack([-h - xi1, -h - xi2, h - xi1, h - xi2]), -jnp.pi, jnp.pi)
-    br = jnp.concatenate([br, jnp.array([-jnp.pi, 0., jnp.pi])])
-    br = jnp.sort(br)
-    x, w = np.polynomial.legendre.leggauss(nodes)
-    lo, hi = br[:-1, None], br[1:, None]
-    a = lo + (hi - lo) * 0.5 * (jnp.asarray(x) + 1.)
-    wa = (hi - lo) * 0.5 * jnp.asarray(w)
-    return jnp.sum(wa * hu_reflection_phase(a, xi1, xi2) * jnp.abs(jnp.sin(a)))
+    return hu_cloud_phase_integral(hu_band_intervals(xi1, xi2), nodes)
 
 
 # Cowan & Agol (2011) rotating photosphere: dP/dxi = (max(cos xi, 0) - P^4) / eps
@@ -612,36 +640,83 @@ def _profile_at(P, xi):
     return jnp.where(ok, jnp.where(ok, Q, 1.) ** 0.25, 0.)
 
 
-def hu_boundaries(P, T0, tcond):
-    """Longitudes ``(xi1, xi2)`` (radians) of the dayside band where ``T0 P(xi) > tcond``
-    (Hu et al. 2015 Sect. 3.3: no clouds, or molten surface): the crossings of the
-    profile on its grid, linearly interpolated. ``xi1 = xi2`` (no band) where the whole
-    dayside is colder; ``(-pi/2, pi/2)`` where it is all hotter."""
+def _hu_dayside(P, T0, tcond):
+    """The cold dayside (``T0 P(xi) <= tcond``) of a profile of :func:`hu_profile`: its
+    intervals ``(s1, e1, s2, e2)`` and the edges ``(xi1, xi2)`` of the hot band around the
+    hottest dayside point (see :func:`hu_cloud_intervals`, :func:`hu_boundaries`)."""
     n = P.shape[-1]
     i0, i1 = n // 4, 3 * n // 4                  # -pi/2 and pi/2
     h = 2. * np.pi / n
-    xi = -0.5 * np.pi + h * np.arange(i1 - i0 + 1)
+    m = i1 - i0 + 1
+    xi = -0.5 * np.pi + h * np.arange(m)
     v = T0 * P[i0:i1 + 1] - tcond
     hot = v > 0
     dv = v[1:] - v[:-1]
     frac = -v[:-1] / jnp.where(dv != 0, dv, 1.)
-    xc = jnp.asarray(xi[:-1]) + h * frac
-    up = (~hot[:-1]) & hot[1:]
-    down = hot[:-1] & (~hot[1:])
-    x_up = jnp.sum(jnp.where(up, xc, 0.))
-    x_down = jnp.sum(jnp.where(down, xc, 0.))
-    xi1 = jnp.where(hot[0], -0.5 * np.pi, jnp.where(jnp.any(up), x_up, 0.))
-    xi2 = jnp.where(hot[-1], 0.5 * np.pi, jnp.where(jnp.any(down), x_down, xi1))
+    xc = jnp.asarray(xi[:-1]) + h * frac           # the crossing within each cell
+    up = (~hot[:-1]) & hot[1:]                     # cold -> hot (west to east)
+    down = hot[:-1] & (~hot[1:])                   # hot -> cold
+
+    def kth(mask, k):                              # the k-th crossing (1-based), and whether there is one
+        sel = mask & (jnp.cumsum(mask) == k)
+        return jnp.sum(jnp.where(sel, xc, 0.)), jnp.any(sel)
+    d1, _ = kth(down, 1)
+    d2, _ = kth(down, 2)
+    u1, has_u1 = kth(up, 1)
+    u2, has_u2 = kth(up, 2)
+    cold0, cold1 = ~hot[0], ~hot[-1]
+    # the cold intervals start at -pi/2 (if cold there) and at each hot -> cold crossing,
+    # and end at each cold -> hot crossing and at pi/2 (if cold there)
+    s1 = jnp.where(cold0, -0.5 * np.pi, d1)
+    s2 = jnp.where(cold0, d1, d2)
+    e1 = jnp.where(has_u1, u1, 0.5 * np.pi)
+    e2 = jnp.where(has_u2, u2, 0.5 * np.pi)
+    count = cold0.astype(int) + jnp.sum(down)
+    s1, e1 = jnp.where(count >= 1, s1, 0.), jnp.where(count >= 1, e1, 0.)
+    s2, e2 = jnp.where(count >= 2, s2, e1), jnp.where(count >= 2, e2, e1)
+    # the hot band around the hottest dayside point
+    jmax = jnp.argmax(v)
+    cell = jnp.arange(m - 1)
+    iu = jnp.max(jnp.where(up & (cell < jmax), cell, -1))
+    idn = jnp.min(jnp.where(down & (cell >= jmax), cell, m))
+    xi1 = jnp.where(iu >= 0, xc[jnp.maximum(iu, 0)], -0.5 * np.pi)
+    xi2 = jnp.where(idn < m - 1, xc[jnp.minimum(idn, m - 2)], 0.5 * np.pi)
     none = ~jnp.any(hot)
-    return jnp.where(none, 0., xi1), jnp.where(none, 0., xi2)
+    return jnp.stack([s1, e1, s2, e2]), jnp.where(none, 0., xi1), jnp.where(none, 0., xi2)
+
+
+def hu_cloud_intervals(P, T0, tcond):
+    """The dayside longitudes (radians) where ``T0 P(xi) <= tcond`` (Hu et al. 2015
+    Sect. 3.3: clouds), for :func:`hu_cloud_reflection`: at most two intervals
+    ``(s1, e1, s2, e2)`` (an empty one has ``s = e``), from the crossings of the profile on
+    its grid, linearly interpolated. Usually the clouds are at the terminators,
+    ``[-pi/2, xi1]`` and ``[xi2, pi/2]`` (:func:`hu_boundaries`); but the dayside is coldest
+    a little downwind of the morning terminator (2 degrees at |eps| = 1, 15-18 for |eps| >=
+    15), so a
+    ``tcond`` between the temperatures there and at the terminator leaves a clear strip at
+    the terminator and a cloud strip inside. Both are kept: the model changes
+    continuously with ``tcond`` and ``eps``. A single-peaked profile has no more than two
+    cold intervals (a third would be dropped)."""
+    return _hu_dayside(P, T0, tcond)[0]
+
+
+def hu_boundaries(P, T0, tcond):
+    """Longitudes ``(xi1, xi2)`` (radians) of the dayside band around the hottest dayside
+    point where ``T0 P(xi) > tcond`` (Hu et al. 2015 Sect. 3.3: no clouds, or molten
+    surface): the crossings of the profile on its grid, linearly interpolated.
+    ``xi1 = xi2 = 0`` (no band) where the whole dayside is colder; ``(-pi/2, pi/2)`` where it
+    is all hotter. A clear strip at the morning terminator, beyond a cloud strip (see
+    :func:`hu_cloud_intervals`), is not part of the band."""
+    _, xi1, xi2 = _hu_dayside(P, T0, tcond)
+    return xi1, xi2
 
 
 def hu_cloud_level(P, tcfrac):
     """The level of the profile ``P`` (of :func:`hu_profile`) at a fraction ``tcfrac`` in [0, 1]
     of its dayside range: ``P_min + tcfrac (P_max - P_min)``. With ``tcond = T0`` times this
     level, the clouds (``T0 P < tcond``) cover part of the dayside for any ``tcfrac`` in
-    (0, 1), and their band (:func:`hu_boundaries` with ``T0 = 1``) depends on ``eps`` and
-    ``tcfrac`` alone, not on ``T0``."""
+    (0, 1), and their extent (:func:`hu_cloud_intervals` with ``T0 = 1``) depends on ``eps``
+    and ``tcfrac`` alone, not on ``T0``."""
     n = P.shape[-1]
     day = P[n // 4:3 * n // 4 + 1]                # -pi/2 to pi/2, as hu_boundaries
     lo, hi = jnp.min(day), jnp.max(day)
