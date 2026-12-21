@@ -61,6 +61,8 @@ is shared by them. Instrument parameters work the same way (`q1_TESS_GB`,
 | `cml11_p1`, `hotspotoff_p1`, `wdrag_p1`, `alpha_p1`, `fprime_p1` | kelp thermal emission: C₁₁, hot-spot offset, drag frequency, α, greenhouse factor f′ | –, degrees, –, –, – |
 | `abond_p1`, `epsilon_p1`, `fgreen_p1` | Hu et al. (2015): Bond albedo, radiative/advective time ratio (> 0: eastward), greenhouse factor | |
 | `tcond_p1`, `kappa_p1` | Hu et al. (2015) clouds: condensation temperature, cloud reflectivity ratio r₁/r₀ | K, – |
+| `tcfrac_p1` (instead of `tcond_p1`) | Hu et al. (2015) clouds: `tcond` as a fraction of the dayside temperature range, in [0, 1] | – |
+| `ra_p1`, `rb_p1` (instead of `abond_p1`, `kappa_p1`; with `tcfrac_p1`) | Hu et al. (2015): Kipping-style reflectivities in [0, 1], `r0 + r1 = sqrt(ra)`, `r0 = sqrt(ra) rb`; the Bond albedo follows | –, – |
 | `refl0_p1`, `refl1_p1`, `xi1_p1`, `xi2_p1` | Hu et al. reflection alone: reflectivities, band longitudes | –, –, degrees, degrees |
 | `teff` | stellar effective temperature, for the thermal models | K |
 

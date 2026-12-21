@@ -69,11 +69,17 @@ __all__ = ['JaxModel']
 _LOG2PI = np.log(2. * np.pi)
 # Kipping-style parameters of kelp's inhomogeneous reflection (each in [0, 1])
 _KIPPING = ('wa', 'wb', 'y1', 'y2')
-# bounded alternative parameters of kelp's inhomogeneous reflection: (lower, upper, what)
-_KELP_BOUNDS = {**{q: (0., 1., 'the Kipping-style parameters wa, wb, y1, y2 must lie in [0, 1]; '
-                               'uniform [0, 1] gives a uniform prior over the allowed region')
-                   for q in _KIPPING},
-                'gkelp': (-1., 1., 'the asymmetry factor gkelp must lie in (-1, 1)')}
+# parameters in [0, 1] of the alternative parametrisations (a missing one is suggested uniform [0, 1])
+_UNIT = _KIPPING + ('ra', 'rb', 'tcfrac')
+# bounded alternative parameters of kelp's and Hu et al.'s models: (lower, upper, what)
+_BOUNDS = {**{q: (0., 1., 'the Kipping-style parameters wa, wb, y1, y2 must lie in [0, 1]; '
+                          'uniform [0, 1] gives a uniform prior over the allowed region')
+              for q in _KIPPING},
+           **{q: (0., 1., 'the Kipping-style reflectivities ra, rb must lie in [0, 1]; uniform [0, 1] '
+                          'gives a uniform prior over r0, r1 >= 0, r0 + r1 <= 1') for q in ('ra', 'rb')},
+           'tcfrac': (0., 1., 'tcfrac, the position of tcond within the dayside temperatures, must lie '
+                              'in [0, 1]'),
+           'gkelp': (-1., 1., 'the asymmetry factor gkelp must lie in (-1, 1)')}
 
 
 def _prior_support(prior):
@@ -529,7 +535,8 @@ class JaxModel:
                     if 'hu' in kinds and len(kinds) > 1:
                         # Hu et al.'s model already has reflection (with clouds when tcond is
                         # given) and thermal emission: another physical model counts one twice
-                        hu = comps[kinds.index('hu')]['names']['abond']
+                        hu = next(v for q, v in comps[kinds.index('hu')]['names'].items()
+                                  if q in phase_curve_keys('hu'))
                         others = {PHASE_CURVE_MODELS[k][2]: next(v for q, v in comps[kinds.index(k)]['names'].items()
                                                                  if q in phase_curve_keys(k))
                                   for k in kinds if k != 'hu'}
@@ -645,12 +652,12 @@ class JaxModel:
             params = list(params)
             if kind == 'kelp_inhomogeneous':
                 params = self._kelp_inhomogeneous_params(tag, sf)
-            if kind == 'hu' and any(f'{q}_{tag}{sf}' in P for q in ('tcond', 'kappa')):
-                params += ['tcond', 'kappa']
+            if kind == 'hu':
+                params = self._hu_params(tag, sf)
             names = {q: f'{q}_{tag}{sf}' for q in params}
             for q, k in names.items():
                 self._need(k, f'{what} of {tag} in {inst}',
-                           ('uniform', [0., 1.]) if q in _KIPPING else None)
+                           ('uniform', [0., 1.]) if q in _UNIT else None)
             if kind in THERMAL_MODELS:
                 names['teff'] = 'teff'
             out.append(dict(kind=kind, names=names))
@@ -681,10 +688,53 @@ class JaxModel:
                 if msg not in self.problems:
                     self.problems.append(msg)
             params += list(given[0] if given else group[-1])
+        self._check_bounds(params, tag, sf)
+        return params
+
+    def _hu_params(self, tag, sf):
+        """Parameters of Hu et al.'s model of planet ``tag`` (suffix ``sf``): ``abond``,
+        ``epsilon``, ``fgreen``, with clouds also ``kappa`` and ``tcond`` or ``tcfrac``; or
+        ``ra``, ``rb``, ``tcfrac`` instead of ``abond``, ``kappa`` (the reflectivities, from
+        which A_B follows). Two of ``tcond``/``tcfrac``, ``ra``/``rb`` with ``abond``/``kappa``,
+        ``ra``/``rb`` with ``tcond``, and ``ra``, ``rb``, ``tcfrac`` beyond [0, 1], are problems."""
+        P = self.priors
+
+        def has(*qs):
+            return [q for q in qs if f'{q}_{tag}{sf}' in P]
+
+        def nm(qs):
+            return '/'.join(f'{q}_{tag}{sf}' for q in qs)
+        problems = []
+        if len(has('tcond', 'tcfrac')) == 2:
+            problems.append(f'Hu et al.\'s clouds of {tag}: priors on {nm(["tcond"])} and {nm(["tcfrac"])}: '
+                            'give one.')
+        if has('ra', 'rb'):
+            if has('abond', 'kappa'):
+                problems.append(f'Hu et al.\'s model of {tag}: priors on {nm(has("ra", "rb"))} and '
+                                f'{nm(has("abond", "kappa"))}: give one parametrisation (with ra, rb the '
+                                'Bond albedo and kappa follow from the reflectivities).')
+            if has('tcond'):
+                problems.append(f'Hu et al.\'s model of {tag}: {nm(has("ra", "rb"))} need tcfrac_{tag}{sf} '
+                                f'instead of {nm(["tcond"])}: with tcond the cloud band depends on the Bond '
+                                'albedo, which follows from the band, and has several solutions.')
+            params = ['ra', 'rb', 'epsilon', 'fgreen', 'tcfrac']
+        else:
+            params = ['abond', 'epsilon', 'fgreen']
+            if has('tcond', 'tcfrac', 'kappa'):
+                params += ['tcfrac' if has('tcfrac') else 'tcond', 'kappa']
+        for msg in problems:
+            if msg not in self.problems:
+                self.problems.append(msg)
+        self._check_bounds(params, tag, sf)
+        return params
+
+    def _check_bounds(self, params, tag, sf):
+        """Problems for priors of the bounded parameters (:data:`_BOUNDS`) beyond their range."""
+        P = self.priors
         for q in params:
             k = f'{q}_{tag}{sf}'
-            if q in _KELP_BOUNDS and k in P:
-                a, b, what = _KELP_BOUNDS[q]
+            if q in _BOUNDS and k in P:
+                a, b, what = _BOUNDS[q]
                 lo, hi = _prior_support(P[k])
                 bad = not (lo >= a and hi <= b)
                 if q == 'gkelp':                       # |g| = 1 is excluded (a fixed value there)
@@ -692,7 +742,6 @@ class JaxModel:
                 msg = f'{k}: {what} (prior support [{lo}, {hi}]).'
                 if bad and msg not in self.problems:
                     self.problems.append(msg)
-        return params
 
     def _eccentric(self, ecc):
         """False if the eccentricity priors fix a circular orbit."""
@@ -1130,17 +1179,31 @@ class JaxModel:
                                             n['teff'], a, jnp.abs(p), n['fprime'], band)
                 flux = _pcm.periodic_interp(Fg, alpha)
         elif kind == 'hu':
-            ab, eps = n['abond'], n['epsilon']
-            valid = (ab >= 0.) & (ab < 1.) & (n['fgreen'] > 0.)
+            eps = n['epsilon']
+            valid = n['fgreen'] > 0.
             prof = _pcm.hu_profile(eps)
-            r0, r1, xi1, xi2 = ab, 0. * ab, jnp.zeros(()), jnp.zeros(())
+            clouds = 'tcond' in n or 'tcfrac' in n
+            xi1, xi2 = jnp.zeros(()), jnp.zeros(())
+            if 'tcfrac' in n:          # the band from the profile alone: tcond within the dayside range
+                level = _pcm.hu_cloud_level(prof, n['tcfrac'])
+                xi1, xi2 = _pcm.hu_boundaries(prof, 1., level)
+                valid = valid & (n['tcfrac'] >= 0.) & (n['tcfrac'] <= 1.)
+            if 'ra' in n:              # the reflectivities (r0 + r1 <= 1), and A_B from them (Eq. 11)
+                r0, r1 = _pcm.albedos_from_kipping(n['ra'], n['rb'])
+                ab = r0 + 2. / 3. * r1 * _pcm.hu_phase_integral(xi1, xi2)
+                valid = valid & (n['ra'] >= 0.) & (n['ra'] <= 1.) & (n['rb'] >= 0.) & (n['rb'] <= 1.)
+            else:
+                ab = n['abond']
+                r0, r1 = ab, 0. * ab
+            T0 = n['teff'] / jnp.sqrt(a) * (1. - jnp.clip(ab, 0., 1.)) ** 0.25
             if 'tcond' in n:
-                T0 = n['teff'] / jnp.sqrt(a) * (1. - jnp.clip(ab, 0., 1.)) ** 0.25
                 xi1, xi2 = _pcm.hu_boundaries(prof, T0, n['tcond'])
+            if clouds and 'ra' not in n:
                 qp = _pcm.hu_phase_integral(xi1, xi2)
                 r0 = ab / (1. + 2. / 3. * n['kappa'] * qp)
                 r1 = n['kappa'] * r0
                 valid = valid & (n['kappa'] >= 0.) & (r0 + r1 <= 1.)
+            valid = valid & (ab >= 0.) & (ab < 1.)
             if alpha is not None:
                 Fg = _pcm.hu_thermal_grid(prof, jnp.clip(ab, 0., 1.), n['fgreen'], n['teff'], a,
                                           jnp.abs(p), band)
@@ -1148,8 +1211,12 @@ class JaxModel:
             else:
                 ag = 2. / 3. * (r0 + r1 * _pcm.hu_reflection_phase(jnp.zeros(()), xi1, xi2))
                 der = dict(Ag=ag)
-                if 'tcond' in n:            # the clouds' band and reflectivities
+                if clouds:                  # the clouds' band and reflectivities
                     der.update(r0=r0, r1=r1, xi1=jnp.degrees(xi1), xi2=jnp.degrees(xi2))
+                if 'tcfrac' in n:
+                    der['tcond'] = T0 * level
+                if 'ra' in n:
+                    der.update(abond=ab, kappa=r1 / r0)
         elif kind == 'hu_reflection':
             r0, r1 = n['refl0'], n['refl1']
             xi1, xi2 = jnp.radians(n['xi1']), jnp.radians(n['xi2'])
@@ -1284,8 +1351,9 @@ class JaxModel:
         (``kelp_Ag``, ``kelp_q``, ``kelp_Ab``: geometric albedo, integral phase function and
         spherical albedo), its inhomogeneous reflection (``kelpinh_g``, or ``kelpinh_Ag`` with a
         ``gkelp`` prior, ``kelpinh_q``, ``kelpinh_Ab``; with ``wa``/``wb`` priors also ``kelpinh_w0``, ``kelpinh_wp``, with
-        ``y1``/``y2`` priors ``kelpinh_x1``, ``kelpinh_x2`` in degrees), Hu et al.'s model (``hu_r0``, ``hu_r1``: reflectivities, ``hu_xi1``,
-        ``hu_xi2``: the low-reflectivity band, degrees, with ``tcond``; ``hu_Ag``) and Hu et al.'s
+        ``y1``/``y2`` priors ``kelpinh_x1``, ``kelpinh_x2`` in degrees), Hu et al.'s model (``hu_Ag``; with clouds ``hu_r0``, ``hu_r1``: reflectivities,
+        ``hu_xi1``, ``hu_xi2``: the low-reflectivity band, degrees; with ``tcfrac`` also
+        ``hu_tcond``, K; with ``ra``/``rb`` also ``hu_abond``, ``hu_kappa``) and Hu et al.'s
         reflection (``hurefl_Ag``, ``hurefl_Ab``); Lambertian (``lambert_Ab = 3/2 A_g``)."""
         pp = self._phase_curve_planet(inst, planet)
         P, a, p, *_ = self._eclipse_frame(pv, pp)

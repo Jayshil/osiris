@@ -51,7 +51,7 @@ __all__ = ['phase_angle', 'lambertian', 'lambert_phase_function', 'homogeneous_r
            'inhomogeneous_reflection', 'inhomogeneous_reflection_g', 'inhomogeneous_sobolev', 'g_from_ag',
            'ag_from_g', 'integral_phase',
            'albedos_from_kipping', 'longitudes_from_kipping', 'band_planck_table', 'band_planck', 'kelp_thermal_grid', 'periodic_interp',
-           'hu_reflection_phase', 'hu_phase_integral', 'hu_profile', 'hu_boundaries',
+           'hu_reflection_phase', 'hu_phase_integral', 'hu_profile', 'hu_boundaries', 'hu_cloud_level',
            'hu_thermal', 'hu_thermal_grid', 'PHASE_GRID', 'H_PLANCK', 'C_LIGHT', 'K_BOLTZMANN']
 
 H_PLANCK = 6.62607015e-34     # J s (exact, SI 2019)
@@ -634,6 +634,18 @@ def hu_boundaries(P, T0, tcond):
     xi2 = jnp.where(hot[-1], 0.5 * np.pi, jnp.where(jnp.any(down), x_down, xi1))
     none = ~jnp.any(hot)
     return jnp.where(none, 0., xi1), jnp.where(none, 0., xi2)
+
+
+def hu_cloud_level(P, tcfrac):
+    """The level of the profile ``P`` (of :func:`hu_profile`) at a fraction ``tcfrac`` in [0, 1]
+    of its dayside range: ``P_min + tcfrac (P_max - P_min)``. With ``tcond = T0`` times this
+    level, the clouds (``T0 P < tcond``) cover part of the dayside for any ``tcfrac`` in
+    (0, 1), and their band (:func:`hu_boundaries` with ``T0 = 1``) depends on ``eps`` and
+    ``tcfrac`` alone, not on ``T0``."""
+    n = P.shape[-1]
+    day = P[n // 4:3 * n // 4 + 1]                # -pi/2 to pi/2, as hu_boundaries
+    lo, hi = jnp.min(day), jnp.max(day)
+    return lo + tcfrac * (hi - lo)
 
 
 def _hu_lon_nodes(alpha, n=_HU_NLON):

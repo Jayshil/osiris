@@ -44,7 +44,7 @@ there, no `fp_` prior: the eclipse depth is the model's flux at the eclipse.
 | kelp homogeneous reflection (Heng, Morris & Kitzmann 2021) | `singlescat`, `g` | single-scattering albedo `omega` in [0, 1) and Henyey-Greenstein asymmetry `g` in (-1, 1) of a uniform atmosphere |
 | kelp inhomogeneous reflection | `agkelp`, `w0`, `wp`, `x1`, `x2` (or `x1prime`, `x2prime` = sin x; or `wa`, `wb` and `y1`, `y2`; or `gkelp` instead of `agkelp`, see below) | geometric albedo (or the asymmetry factor `g` in (-1, 1)); single-scattering albedos `w0` and `w0 + wp` outside and inside the band of longitudes `x1 <= x2` (degrees, 0 = substellar; kelp's sign, see below) |
 | kelp thermal (Morris et al. 2022) | `cml11`, `hotspotoff`, `wdrag`, `alpha`, `fprime`, and `teff` | the temperature map `T = f' T_eff a^-1/2 (1 + h_11)` from Hermite functions: amplitude `C_11`, hot-spot offset (degrees; kelp's sign, see below), drag frequency, `alpha`, greenhouse factor `f'` |
-| Hu et al. (2015) | `abond`, `epsilon`, `fgreen`, and `teff`; optional `tcond`, `kappa` | thermal emission of the rotating photosphere of Cowan & Agol (2011) (Bond albedo, radiative/advective time ratio `epsilon`, positive = eastward winds, greenhouse factor) and Lambertian reflection with reflectivity `r0 = A_B`; with `tcond` (condensation temperature, K) and `kappa = r1/r0`, the dayside colder than `tcond` reflects `r0 + r1` (clouds), the rest `r0`, with `A_B` kept as given |
+| Hu et al. (2015) | `abond`, `epsilon`, `fgreen`, and `teff`; optional `tcond` (or `tcfrac`), `kappa`; or `ra`, `rb`, `tcfrac` instead of `abond`, `kappa` (see below) | thermal emission of the rotating photosphere of Cowan & Agol (2011) (Bond albedo, radiative/advective time ratio `epsilon`, positive = eastward winds, greenhouse factor) and Lambertian reflection with reflectivity `r0 = A_B`; with `tcond` (condensation temperature, K) and `kappa = r1/r0`, the dayside colder than `tcond` reflects `r0 + r1` (clouds), the rest `r0`, with `A_B` kept as given; `tcfrac` in [0, 1] puts `tcond` within the dayside temperatures |
 | Hu et al. reflection alone | `refl0`, `refl1`, `xi1`, `xi2` | reflectivities `r0` everywhere and `r0 + r1` outside the band `xi1 <= xi2` (degrees, positive = east) |
 
 Hu et al.'s model is complete on its own: it already has the reflected light
@@ -54,6 +54,32 @@ derives) and the thermal emission. Do not add `refl0`, `refl1`, `xi1`,
 `load` refuses that, since the reflection or the emission would be counted
 twice. The other models can be added together (e.g. a Lambertian reflection
 and kelp's thermal emission).
+
+With `abond`, `kappa` and `tcond` the clouds are allowed only where
+`r0 + r1 <= 1` (elsewhere the likelihood is -inf), and `tcond` changes the
+model only while it lies between the coolest and the hottest dayside
+temperatures: beyond them the dayside is all clear or all cloudy, which is the
+model without clouds, with `tcond` and `kappa` free. NUTS meets both as
+divergences and slow, long trajectories. Two options remove them:
+
+- `tcfrac` in [0, 1] instead of `tcond`: `tcond = T_min + tcfrac (T_max - T_min)`,
+  with `T_min`, `T_max` the dayside's coolest and hottest temperatures (of
+  `T0 P(xi)`, `-90 <= xi <= 90` degrees), so every `tcfrac` in (0, 1) gives a
+  partial cloud band. The band then depends on `epsilon` and `tcfrac` alone
+  (`T0` cancels), not on `A_B`. Reported: `hu_tcond_...` (K).
+- `ra`, `rb` in [0, 1] instead of `abond`, `kappa` (with `tcfrac`): the
+  reflectivities `r0 + r1 = sqrt(ra)`, `r0 = sqrt(ra) rb` (as `wa`, `wb` above:
+  with uniform [0, 1] priors, uniform over `r0, r1 >= 0, r0 + r1 <= 1`), and the
+  Bond albedo from them, `A_B = r0 + (2/3) r1 q'` (Hu et al.'s Eq. 11, `q'` the
+  band's phase integral). Every draw is allowed. Reported: `hu_abond_...`,
+  `hu_kappa_...`. With `tcond` the band depends on `A_B` (through `T0`), which
+  follows from the band: `A_B` can have several solutions, and `load` refuses
+  `ra`, `rb` with `tcond`.
+
+So Hu et al.'s model takes `abond` (no clouds), `abond`, `kappa`, `tcond`,
+`abond`, `kappa`, `tcfrac`, or `ra`, `rb`, `tcfrac`, each with `epsilon`,
+`fgreen` and `teff`. A uniform `tcfrac` and a uniform `tcond` are different
+priors, and so are uniform `ra`, `rb` and uniform `abond`, `kappa`.
 
 kelp's inhomogeneous model allows only `w0 + wp <= 1` and `x1 <= x2`: elsewhere
 the likelihood is -inf, a wall that NUTS hits as divergences when the posterior
@@ -117,7 +143,8 @@ Conventions:
   albedos: `lambert_Ab_p1_CH` (`3/2 A_g`), `kelp_Ag_...`, `kelp_q_...`,
   `kelp_Ab_...` (geometric albedo, phase integral, spherical albedo),
   `kelpinh_g_...` (`kelpinh_Ag_...` with `gkelp`), `kelpinh_q_...`, `kelpinh_Ab_...`, `hu_Ag_...` (with
-  `tcond` also `hu_r0_...`, `hu_r1_...`, `hu_xi1_..._deg`, `hu_xi2_..._deg`),
+  clouds also `hu_r0_...`, `hu_r1_...`, `hu_xi1_..._deg`, `hu_xi2_..._deg`; with
+  `tcfrac` `hu_tcond_...`; with `ra`, `rb` `hu_abond_...`, `hu_kappa_...`),
   `hurefl_Ag_...`, `hurefl_Ab_...`. `results.phase_curve_samples('p1', 'CH')`
   gives the phase curves of posterior draws over the orbit.
 

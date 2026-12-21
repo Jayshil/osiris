@@ -45,7 +45,7 @@ _RESERVED = {'p', 'P', 't0', 'a', 'b', 'rho', 'inc', 'ecc', 'e', 'omega', 'w', '
              'q1', 'q2', 'q3', 'q4', 'u1', 'u2', 'c1', 'c2', 'c3', 'c4', 'fp', 'C1', 'C2',
              'D1', 'D2', 'L', 'mflux', 'mdilution', 'GP', 'lc', 'rv', 'phaseoffset', 'dt', 'T',
              'secosomega', 'sesinomega', 'esinomega', 'ecosomega', 'r1', 'r2', 'K', 'mu',
-             'aglambert', 'singlescat', 'g', 'agkelp', 'w0', 'wp', 'x1', 'x2', 'x1prime', 'x2prime', 'wa', 'wb', 'y1', 'y2', 'gkelp',
+             'aglambert', 'singlescat', 'g', 'agkelp', 'w0', 'wp', 'x1', 'x2', 'x1prime', 'x2prime', 'wa', 'wb', 'y1', 'y2', 'gkelp', 'ra', 'rb', 'tcfrac',
              'cml11', 'hotspotoff', 'wdrag', 'alpha', 'fprime', 'abond', 'epsilon', 'fgreen', 'tcond',
              'kappa', 'refl0', 'refl1', 'xi1', 'xi2', 'teff', 'phi'}
 
@@ -96,8 +96,9 @@ def gp_variables(priors, ds):
 #: (the sines of ``x1``/``x2``) or ``y1``/``y2`` instead of ``x1``/``x2``, and ``wa``/``wb``
 #: instead of ``w0``/``wp`` (Kipping-style, each in [0, 1]: see
 #: :func:`osiris.models.phasecurves.albedos_from_kipping` and ``longitudes_from_kipping``), and
-#: ``gkelp`` instead of ``agkelp`` (:data:`PHASE_CURVE_ALT_KEYS`); Hu et al.'s full model takes ``tcond`` and ``kappa``
-#: for clouds (or a molten surface) that follow the temperature map. The thermal models need
+#: ``gkelp`` instead of ``agkelp`` (:data:`PHASE_CURVE_ALT_KEYS`); Hu et al.'s full model takes ``tcond`` (or
+#: ``tcfrac``) and ``kappa`` for clouds (or a molten surface) that follow the temperature map,
+#: or ``ra``, ``rb`` and ``tcfrac`` instead of ``abond`` and ``kappa``. The thermal models need
 #: a ``teff`` prior (stellar effective temperature, K) and the filter of each instrument.
 PHASE_CURVE_MODELS = {
     'lambert': ('aglambert', ('aglambert',), 'Lambertian phase curve'),
@@ -110,8 +111,10 @@ PHASE_CURVE_MODELS = {
 THERMAL_MODELS = ('kelp_thermal', 'hu')
 #: Parameters that switch a physical model on instead of its first one: kelp's inhomogeneous
 #: model takes the asymmetry factor ``gkelp`` (in (-1, 1)) instead of the geometric albedo
-#: ``agkelp``, which then follows from it (:func:`osiris.models.phasecurves.ag_from_g`).
-PHASE_CURVE_ALT_KEYS = {'kelp_inhomogeneous': ('gkelp',)}
+#: ``agkelp``, which then follows from it (:func:`osiris.models.phasecurves.ag_from_g`); Hu et
+#: al.'s model with clouds takes the reflectivities ``ra``, ``rb`` (Kipping-style, with
+#: ``tcfrac``) instead of ``abond`` and ``kappa``, which then follow from them.
+PHASE_CURVE_ALT_KEYS = {'kelp_inhomogeneous': ('gkelp',), 'hu': ('ra',)}
 
 
 def phase_curve_keys(kind):

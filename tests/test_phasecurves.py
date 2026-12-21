@@ -273,6 +273,28 @@ def test_hu_boundaries():
     assert np.isfinite(float(g)) and float(g) > 0
 
 
+def test_hu_cloud_level():
+    """``tcfrac`` in (0, 1) always gives a partial cloud band, the same for every ``T0``
+    (``tcond = T0`` times the level), from the coolest to the hottest dayside point."""
+    for eps in (-3., 0.5, 5., 50.):
+        P = pc.hu_profile(jnp.asarray(eps))
+        day = np.asarray(P)[256:769]
+        assert float(pc.hu_cloud_level(P, 0.)) == pytest.approx(day.min())
+        assert float(pc.hu_cloud_level(P, 1.)) == pytest.approx(day.max())
+        last = None
+        for u in (0.05, 0.3, 0.7, 0.95):
+            lev = pc.hu_cloud_level(P, u)
+            x1, x2 = (float(v) for v in pc.hu_boundaries(P, 1., lev))
+            assert -np.pi / 2 <= x1 < x2 <= np.pi / 2 and x2 - x1 < np.pi - 1e-6   # partial
+            for T0 in (900., 2500.):
+                np.testing.assert_allclose(np.asarray(pc.hu_boundaries(P, T0, T0 * lev)), (x1, x2), atol=1e-12)
+            if last is not None:
+                assert x2 - x1 <= last                   # a higher tcfrac: more clouds
+            last = x2 - x1
+        g = jax.grad(lambda u: pc.hu_phase_integral(*pc.hu_boundaries(P, 1., pc.hu_cloud_level(P, u))))(0.5)
+        assert np.isfinite(float(g))
+
+
 def test_hu_thermal_against_quadrature():
     """The thermal flux of Hu et al., as a fit computes it (on the phase grid, then
     interpolated), against scipy's adaptive quadrature over longitude (split at the
@@ -656,6 +678,114 @@ def test_kelp_inhomogeneous_gkelp_prior_rules():
     with pytest.raises(osiris.MissingPriorError, match='counted twice') as err:
         _quiet(osiris.load, priors=pri, filters={'CH': _filter()}, **_data())
     assert any('abond_p1' in p and 'gkelp_p1' in p for p in err.value.problems)
+
+
+HU_COMMON = {'epsilon_p1': ('uniform', [-10., 10.]), 'fgreen_p1': ('uniform', [1., 2.]),
+             'teff': ('normal', [8000., 100.])}
+HU_FRAC = dict(HU_COMMON, abond_p1=('uniform', [0., 0.9]), kappa_p1=('uniform', [0., 3.]),
+               tcfrac_p1=('uniform', [0., 1.]))
+HU_R = dict(HU_COMMON, ra_p1=('uniform', [0., 1.]), rb_p1=('uniform', [0., 1.]), tcfrac_p1=('uniform', [0., 1.]))
+
+
+def _hu_direct(pv, alpha, band):
+    """Hu et al.'s model with ``tcfrac`` (and ``ra``/``rb`` or ``abond``/``kappa``) from the
+    functions: (flux, A_B, r0, r1, xi1, xi2, tcond)."""
+    a, p = float(pv['a_p1']), float(pv['p_p1'])
+    P = pc.hu_profile(pv['epsilon_p1'])
+    lev = pc.hu_cloud_level(P, pv['tcfrac_p1'])
+    x1, x2 = pc.hu_boundaries(P, 1., lev)
+    qp = pc.hu_phase_integral(x1, x2)
+    if 'ra_p1' in pv:
+        r0, r1 = pc.albedos_from_kipping(pv['ra_p1'], pv['rb_p1'])
+        ab = r0 + 2. / 3. * r1 * qp
+    else:
+        ab = pv['abond_p1']
+        r0 = ab / (1. + 2. / 3. * pv['kappa_p1'] * qp)
+        r1 = pv['kappa_p1'] * r0
+    lam = pc.lambert_phase_function(jnp.abs(jnp.sin(alpha)), jnp.cos(alpha))
+    Fg = pc.hu_thermal_grid(P, ab, pv['fgreen_p1'], pv['teff'], a, p, band)
+    F = pc.periodic_interp(Fg, alpha) + 2. / 3. * (p / a) ** 2 * (r0 * lam + r1 * pc.hu_reflection_phase(alpha, x1, x2))
+    tc = pv['teff'] / np.sqrt(a) * (1. - ab) ** 0.25 * lev
+    return F, ab, r0, r1, x1, x2, tc
+
+
+@pytest.mark.parametrize('setup', ['ra', 'abond'])
+def test_hu_tcfrac_through_load(setup):
+    """Hu et al.'s model with ``tcfrac`` (and ``ra``, ``rb`` or ``abond``, ``kappa``) agrees with
+    the functions; the derived ``hu_tcond`` puts the band where ``tcond`` would. With ``ra``,
+    ``rb`` every prior draw is allowed (no -inf region), A_B and kappa are derived; gradients
+    are finite."""
+    pri = dict(_base(), **(HU_R if setup == 'ra' else HU_FRAC), **_nuisance())
+    assert osiris.priors.model_report(pri, ['CH'])['CH']['phasecurve']
+    m = _quiet(osiris.load, priors=pri, filters={'CH': _filter()}, **_data()).model()
+    names = set(m.config['CH']['planets'][0]['pc'][0]['names'])
+    assert names == ({'ra', 'rb', 'epsilon', 'fgreen', 'tcfrac', 'teff'} if setup == 'ra'
+                     else {'abond', 'epsilon', 'fgreen', 'tcfrac', 'kappa', 'teff'})
+    band = m.config['CH']['band']
+    phase = np.linspace(-0.45, 0.45, 91)
+    alpha = jnp.asarray(2. * np.pi * phase)
+    ok = 0
+    for x in m.prior_set.sample(np.random.default_rng(7), 20):
+        pv = m.params(jnp.asarray(x))
+        F, ab, r0, r1, x1, x2, tc = _hu_direct(pv, alpha, band)
+        lnl = float(m.log_likelihood(x))
+        if setup == 'abond' and not float(r0 + r1) <= 1.:
+            assert lnl == -np.inf
+            continue
+        assert np.isfinite(lnl)
+        ok += 1
+        F = np.asarray(F)
+        np.testing.assert_allclose(np.asarray(m.planet_phase_curve(pv, 'CH', 'p1', jnp.asarray(phase))), F,
+                                   rtol=0, atol=1e-8 * np.abs(F).max())
+        der = m.phase_curve_parameters(pv, 'CH', 'p1')
+        for k, v in dict(r0=r0, r1=r1, xi1=jnp.degrees(x1), xi2=jnp.degrees(x2), tcond=tc).items():
+            assert float(der[f'hu_{k}']) == pytest.approx(float(v), rel=1e-10, abs=1e-12)
+        # the band from tcond = hu_tcond is the same
+        T0e = pv['teff'] / np.sqrt(float(pv['a_p1'])) * (1. - ab) ** 0.25
+        np.testing.assert_allclose(np.asarray(pc.hu_boundaries(pc.hu_profile(pv['epsilon_p1']), T0e, tc)),
+                                   np.asarray((x1, x2)), atol=1e-10)
+        if setup == 'ra':
+            assert float(der['hu_abond']) == pytest.approx(float(ab), rel=1e-12)
+            assert float(der['hu_kappa']) == pytest.approx(float(r1 / r0), rel=1e-12)
+            assert 0. <= float(ab) < 1. and float(r0 + r1) <= 1. + 1e-12
+        else:
+            assert 'hu_abond' not in der and 'hu_kappa' not in der
+        assert np.all(np.isfinite(np.asarray(jax.grad(m.log_density)(jnp.asarray(m.prior_set.unconstrain(x))))))
+    assert ok == 20 if setup == 'ra' else ok > 0
+
+
+def test_hu_reparametrisation_prior_rules():
+    """``ra``/``rb`` with ``tcond`` (A_B would have several solutions), with ``abond``/``kappa``,
+    ``tcond`` with ``tcfrac``, and ``ra``, ``rb``, ``tcfrac`` beyond [0, 1] are refused; a
+    missing one is asked for with a uniform [0, 1] suggestion; Hu et al.'s model with ``ra``
+    combined with another physical model names ``ra``."""
+    def problems(pri, filters=True):
+        with pytest.raises(osiris.MissingPriorError) as err:
+            _quiet(osiris.load, priors=dict(_base(), **_nuisance(), **pri),
+                   filters={'CH': _filter()} if filters else None, **_data())
+        return err.value.problems + [str(err.value)]
+    tcond = ('uniform', [1000., 3000.])
+    no_frac = {k: v for k, v in HU_R.items() if k != 'tcfrac_p1'}
+    assert any('several solutions' in p for p in problems(dict(no_frac, tcond_p1=tcond)))
+    assert any('several solutions' in p for p in problems(dict(HU_R, tcond_p1=tcond)))
+    assert any('tcond_p1 and tcfrac_p1' in p for p in problems(dict(HU_FRAC, tcond_p1=tcond)))
+    for extra in ({'abond_p1': ('uniform', [0., 1.])}, {'kappa_p1': ('uniform', [0., 3.])}):
+        assert any('give one parametrisation' in p for p in problems(dict(HU_R, **extra)))
+    for q in ('ra_p1', 'rb_p1', 'tcfrac_p1'):
+        for bad in (('uniform', [0., 1.2]), ('normal', [0.5, 0.1])):
+            assert any(p.startswith(f'{q}:') and 'prior support' in p for p in problems(dict(HU_R, **{q: bad})))
+    # a missing rb / tcfrac (also with abond and kappa) is asked for
+    for pri, miss in ((no_frac, 'tcfrac_p1'), ({k: v for k, v in HU_R.items() if k != 'rb_p1'}, 'rb_p1'),
+                      ({k: v for k, v in HU_FRAC.items() if k != 'tcfrac_p1'}, 'tcfrac_p1')):
+        if miss == 'tcfrac_p1' and 'abond_p1' in pri:     # abond + kappa alone ask for tcond
+            assert any('tcond_p1' in p for p in problems(pri))
+        else:
+            assert any(miss in p for p in problems(pri))
+    # without the abond/kappa/tcond setup's -inf: the Hu combination names ra
+    with pytest.raises(osiris.MissingPriorError, match='counted twice') as err:
+        _quiet(osiris.load, priors=dict(_base(), **_nuisance(), **HU_R, **MODELS['lambert']),
+               filters={'CH': _filter()}, **_data())
+    assert any('ra_p1' in p and 'aglambert_p1' in p for p in err.value.problems)
 
 
 def test_hu_is_not_combined_with_other_physical_models():
