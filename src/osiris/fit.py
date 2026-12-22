@@ -7,7 +7,7 @@ dataset object.
 
 ``results.posteriors`` is juliet's dict; ``results.lc.evaluate(...)`` and
 ``results.rv.evaluate(...)`` take juliet's arguments
-(:mod:`osiris.evaluate`). The other methods (``summary``, ``diagnostics``,
+(:mod:`osiris.evaluate`). The other methods (``summary``, ``derived_samples``, ``diagnostics``,
 ``report``, ``noise``, ``residuals``, ``rv_residuals``, ``rv_noise``,
 ``phase_curve``, ``model_comparison``) are osiris's.
 
@@ -437,8 +437,14 @@ class fit(MapFit):
         """One paragraph on the run, with warnings where convergence is doubtful."""
         return self.results.report()
 
-    def summary(self, save=True):
-        """Table of parameters: fitted (median and 68% interval), fixed and derived.
+    def derived_samples(self, nsamples=None):
+        """Posterior draws of the derived quantities of :meth:`summary`, in its units.
+
+        Returns a dict like ``<out_folder>/derived_samples.npz``: ``{name: draws}``,
+        each aligned with the posterior draws (``posteriors['posterior_samples']``,
+        the kept draws of :meth:`osiris.results.JaxResults.flat`), except the quantities
+        of physical phase curves and maps, computed on a subset of the draws: for those
+        ``index__<name>`` holds the positions of their draws among the posterior draws.
 
         Derived: transit times of ``dt_`` TTV priors, period and time of transit of
         ``T_`` TTV priors, transit depth ``(Rp/R*)^2`` and eclipse depth (ppm), for
@@ -449,44 +455,28 @@ class fit(MapFit):
         offsets of the maximum and minimum (degrees, positive = eastward;
         :meth:`phase_curve`); for the physical phase curves the same per planet
         and instrument, with the dayside flux and the quantities of each model
-        (albedos, phase integrals, ...; :meth:`phase_curve_samples`). Saved to
-        ``<out_folder>/summary.ecsv``.
+        (albedos, phase integrals, ...; :meth:`phase_curve_samples`), and for planet maps
+        the quantities of :meth:`osiris.maps.MapPosterior.summary`.
 
-        The draws of the derived rows are saved to ``<out_folder>/derived_samples.npz``:
-        an array per row name, in the units of the summary. Each is aligned with the
-        posterior draws (``posteriors['posterior_samples']``, the kept draws of
-        :meth:`osiris.results.JaxResults.flat`) or, for the quantities computed on a
-        subset of them (physical phase curves, maps), comes with ``index__<name>``: the
-        positions of its draws among the posterior draws.
+        Parameters
+        ----------
+        nsamples : int or None
+            Draws for the physical phase curves and maps. None: 4000 and 2000 (as in the
+            summary); a number gives both the same draws, so one index for all of them
+            (:meth:`osiris.evaluate.JaxEvaluator.draw_index`).
         """
-        from astropy.table import Table
         post = self.posteriors['posterior_samples']
-        rows = []
-
-        def q(v):
-            lo, md, hi = np.percentile(v, [15.865, 50., 84.135])
-            return md, hi - md, md - lo
-
-        samples, index = {}, {}               # the draws of the derived rows
+        out = {}
 
         def add(name, v, idx=None):
-            v = np.asarray(v, float)
-            rows.append((name, *q(v), 'derived'))
-            samples[name] = v
+            out[name] = np.asarray(v, float)
             if idx is not None:
-                index[f'index__{name}'] = idx
+                out[f'index__{name}'] = idx
 
-        derived = self._derived_names()
-        for k, v in post.items():
-            if k in ('unnamed', 'loglike'):
-                continue
-            if k in derived:
-                add(k, v)
-            else:
-                rows.append((k, *q(np.asarray(v)), 'fitted'))
-        for k, p in self.priors.items():
-            if str(p['distribution']).lower() == 'fixed' and k not in post:
-                rows.append((k, float(np.atleast_1d(p['hyperparameters'])[0]), 0., 0., 'fixed'))
+        ttv = self._derived_names()
+        for k in post:
+            if k in ttv:
+                add(k, post[k])
         planets = sorted({k.split('_')[1] for k in list(post) + list(self.priors)
                           if len(k.split('_')) > 1 and k.split('_')[1][:1] == 'p'
                           and k.split('_')[1][1:].isdigit()}, key=lambda s: int(s[1:]))
@@ -514,8 +504,34 @@ class fit(MapFit):
                 for k, v in zip(('ecc', 'omega'), self._eccentricity(pl)):
                     if np.size(v) > 1:
                         add(f'{k}_{pl}', v)
-        for row in self._phase_curve_draws() + self._map_draws():
+        pc = {} if nsamples is None else dict(nsamples=nsamples)
+        for row in self._phase_curve_draws(**pc) + self._map_draws(**pc):
             add(*row)
+        return out
+
+    def summary(self, save=True):
+        """Table of parameters: fitted (median and 68% interval), fixed and derived
+        (:meth:`derived_samples`). Saved to ``<out_folder>/summary.ecsv``, and the draws
+        of the derived rows to ``<out_folder>/derived_samples.npz`` (the dict of
+        :meth:`derived_samples`).
+        """
+        from astropy.table import Table
+        post = self.posteriors['posterior_samples']
+
+        def q(v):
+            lo, md, hi = np.percentile(v, [15.865, 50., 84.135])
+            return md, hi - md, md - lo
+
+        der = self.derived_samples()
+        ttv = self._derived_names()
+        rows = [(k, *q(np.asarray(v)), 'fitted') for k, v in post.items()
+                if k not in ('unnamed', 'loglike') and k not in ttv]
+        rows += [(k, *q(der[k]), 'derived') for k in post if k in ttv]
+        for k, p in self.priors.items():
+            if str(p['distribution']).lower() == 'fixed' and k not in post:
+                rows.append((k, float(np.atleast_1d(p['hyperparameters'])[0]), 0., 0., 'fixed'))
+        rows += [(k, *q(v), 'derived') for k, v in der.items()
+                 if k not in ttv and not k.startswith('index__')]
         tab = Table(rows=rows, names=('name', 'median', 'err_plus', 'err_minus', 'kind'),
                     dtype=(str, float, float, float, str))
         if self.results.lnZ is not None:
@@ -525,7 +541,7 @@ class fit(MapFit):
             tab.meta['positive_kept'] = self.results.nkept / self.results.keep.size
         if save and self.out_folder is not None:
             tab.write(os.path.join(self.out_folder, 'summary.ecsv'), overwrite=True)
-            np.savez(os.path.join(self.out_folder, DERIVED_FILE), **samples, **index)
+            np.savez(os.path.join(self.out_folder, DERIVED_FILE), **der)
         return tab
 
     def _catwoman_draws(self):
@@ -639,6 +655,47 @@ class fit(MapFit):
         if key not in self._map_cache[1]:
             self._map_cache[1][key] = map_from_fit(self, planet=planet, dataset=instrument,
                                                    nsamples=nsamples, step=step)
+        return self._map_cache[1][key]
+
+    def thermal_map_datasets(self, planet='p1'):
+        """Datasets with a kelp thermal phase curve of ``planet`` (they have a temperature
+        map, :meth:`temperature_map`)."""
+        return [n for n in self.model.names for pp in self.model.config[n]['planets']
+                if pp['tag'] == planet and any(c['kind'] == 'kelp_thermal' for c in pp.get('pc', ()))]
+
+    def temperature_map(self, planet='p1', instrument=None, nsamples=2000, step=2.):
+        """Posterior of the temperature map of kelp's thermal phase curve of ``planet`` in
+        dataset ``instrument`` (its only dataset with one if None):
+        :class:`osiris.maps.TemperatureMapPosterior` of ``nsamples`` draws (the draws of
+        :meth:`osiris.evaluate.JaxEvaluator.draws`) on a ``step``-degree grid."""
+        import jax
+        import jax.numpy as jnp
+        from .maps import TemperatureMapPosterior
+        names = self.thermal_map_datasets(planet)
+        if instrument is None:
+            if len(names) != 1:
+                raise ValueError(f'{planet} has kelp thermal phase curves in {names}: give instrument=.'
+                                 if names else f'This fit has no kelp thermal phase curve of {planet}.')
+            instrument = names[0]
+        if instrument not in names:
+            raise ValueError(f'No kelp thermal phase curve of {planet} in {instrument!r} (they are in {names}).')
+        key = ('temperature', planet, instrument, nsamples, step)
+        if self._map_cache is None or self._map_cache[0] is not self.results:
+            self._map_cache = (self.results, {})
+        if key not in self._map_cache[1]:
+            m = self.model
+            pp = next(q for q in m.config[instrument]['planets'] if q['tag'] == planet)
+            c = next(c for c in pp['pc'] if c['kind'] == 'kelp_thermal')
+
+            def args(q):
+                pv = m.params(q)
+                n = {k: pv[v] for k, v in c['names'].items()}
+                a = m._eclipse_frame(pv, pp)[1]
+                return jnp.stack([jnp.radians(n['hotspotoff']), n['wdrag'], n['alpha'], n['cml11'], n['teff'],
+                                  a, n['fprime']])
+
+            x = jnp.asarray(self.evaluator.draws(nsamples))
+            self._map_cache[1][key] = TemperatureMapPosterior(np.asarray(jax.jit(jax.vmap(args))(x)), step=step)
         return self._map_cache[1][key]
 
     def _map_draws(self, nsamples=2000):

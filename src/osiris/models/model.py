@@ -1178,6 +1178,10 @@ class JaxModel:
                 Fg = _pcm.kelp_thermal_grid(jnp.radians(n['hotspotoff']), n['wdrag'], n['alpha'], n['cml11'],
                                             n['teff'], a, jnp.abs(p), n['fprime'], band)
                 flux = _pcm.periodic_interp(Fg, alpha)
+            else:
+                ab, eps = _pcm.kelp_albedo_redistribution(jnp.radians(n['hotspotoff']), n['wdrag'], n['alpha'],
+                                                          n['cml11'], n['fprime'])
+                der = dict(Ab=ab, eps=eps)
         elif kind == 'hu':
             eps = n['epsilon']
             valid = n['fgreen'] > 0.
@@ -1357,18 +1361,18 @@ class JaxModel:
         ``y1``/``y2`` priors ``kelpinh_x1``, ``kelpinh_x2`` in degrees), Hu et al.'s model (``hu_Ag``; with clouds ``hu_r0``, ``hu_r1``: reflectivities,
         ``hu_xi1``, ``hu_xi2``: the low-reflectivity band, degrees; with ``tcfrac`` also
         ``hu_tcond``, K; with ``ra``/``rb`` also ``hu_abond``, ``hu_kappa``) and Hu et al.'s
-        reflection (``hurefl_Ag``, ``hurefl_Ab``); Lambertian (``lambert_Ab = 3/2 A_g``)."""
+        reflection (``hurefl_Ag``, ``hurefl_Ab``); Lambertian (``lambert_Ab = 3/2 A_g``); kelp's
+        thermal emission (``kelpth_Ab``, ``kelpth_eps``: Bond albedo and heat redistribution
+        efficiency of its temperature map, :func:`~osiris.models.phasecurves.kelp_albedo_redistribution`)."""
         pp = self._phase_curve_planet(inst, planet)
         P, a, p, *_ = self._eclipse_frame(pv, pp)
         prefix = dict(lambert='lambert', kelp_reflection='kelp', kelp_inhomogeneous='kelpinh', hu='hu',
-                      hu_reflection='hurefl')
+                      hu_reflection='hurefl', kelp_thermal='kelpth')
         out = {}
         for c in pp.get('pc', ()):
             n = {q: pv[k] for q, k in c['names'].items()}
             if c['kind'] == 'lambert':
                 out['lambert_Ab'] = 1.5 * n['aglambert']
-                continue
-            if c['kind'] == 'kelp_thermal':
                 continue
             der = self._circular_phase_curve(c['kind'], n, None, a, p, self.config[inst]['band'])[2]
             out.update({f'{prefix[c["kind"]]}_{k}': v for k, v in der.items()})

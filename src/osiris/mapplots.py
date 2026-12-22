@@ -1,7 +1,9 @@
 """Plots of eclipse-map fits (:class:`osiris.fit` with ``planet_map``).
 
 Every function takes the fit and draws on new or given axes; maps come from
-:meth:`osiris.fit.planet_map` (posterior draws on a grid). Longitudes are positive
+:meth:`osiris.fit.planet_map` (posterior draws on a grid). :func:`plot_map` and
+:func:`plot_map_summary` also show the temperature map of kelp's thermal phase curve
+(:meth:`osiris.fit.temperature_map`), for a planet without an eclipse map. Longitudes are positive
 east (the hot spot of a superrotating atmosphere is at positive longitude), latitudes
 positive towards the orbit normal (a convention: photometry cannot tell north from
 south).
@@ -22,7 +24,25 @@ def _edges(c):
     return np.r_[c[0] - d[0] / 2, c[:-1] + d / 2, c[-1] + d[-1] / 2]
 
 
+def _posterior(fit, planet, mp):
+    """``mp``, or the planet's eclipse map, or the temperature map of its kelp thermal
+    phase curve."""
+    if mp is not None:
+        return mp
+    if planet in (getattr(fit, 'planet_maps', None) or {}):
+        return fit.planet_map(planet)
+    return fit.temperature_map(planet)
+
+
 def _field(mp, what, **tb):
+    if getattr(mp, 'temperature', False):           # a temperature map (K)
+        if what in ('median', 'temperature'):
+            return mp.median_map(), 'Temperature (K)'
+        if what in ('sd', 'temperature_sd'):
+            return mp.sd_map(), 'Temperature s.d. (K)'
+        if what == 'snr':
+            return mp.median_map() / mp.sd_map(), 'Median / standard deviation'
+        raise ValueError(f'what={what!r}')
     if what == 'median':
         return mp.median_map() * 1e6, 'Map value (ppm of the stellar flux)'
     if what == 'sd':
@@ -59,8 +79,10 @@ def plot_map(fit, planet='p1', what='median', projection='mollweide', ax=None, c
     ``'temperature'`` or ``'temperature_sd'`` (``tb``: ``wave``, ``response``,
     ``teff_star`` or ``stellar_flux`` of :meth:`MapPosterior.temperature_maps`).
     ``projection``: ``'mollweide'`` or ``'rect'`` (longitude-latitude). Marks the
-    substellar point (+) and the posterior hot spot (median and 68% range)."""
-    mp = mp or fit.planet_map(planet)
+    substellar point (+) and the posterior hot spot (median and 68% range). For a kelp
+    temperature map (:class:`osiris.maps.TemperatureMapPosterior`) ``'median'`` and
+    ``'sd'`` are temperatures already, and ``tb`` is not needed."""
+    mp = _posterior(fit, planet, mp)
     F, label = _field(mp, what, **tb)
     if ax is None:
         fig = plt.figure(figsize=(7, 4))
@@ -97,15 +119,24 @@ def plot_map(fit, planet='p1', what='median', projection='mollweide', ax=None, c
 
 def plot_map_summary(fit, planet='p1', mp=None, **tb):
     """Median map, its standard deviation and median/sd (Mollweide), and the
-    brightness-temperature map when ``tb`` is given."""
-    mp = mp or fit.planet_map(planet)
+    brightness-temperature map when ``tb`` is given. For a kelp temperature map: the
+    median temperature, its standard deviation and median/sd (colours from the 2nd to the
+    98th percentile: the s.d. vanishes where the parameters do not move the map)."""
+    mp = _posterior(fit, planet, mp)
+    temp = getattr(mp, 'temperature', False)
+    if temp and tb:
+        raise ValueError(f'The map of {planet} is a temperature map already: no {sorted(tb)} needed.')
     whats = ['median', 'sd', 'snr'] + (['temperature'] if tb else [])
     fig = plt.figure(figsize=(5.2 * len(whats), 3.8))
     for i, w in enumerate(whats):
         ax = fig.add_subplot(1, len(whats), i + 1, projection='mollweide')
+        lim = {}
+        if temp and w == 'snr':      # the s.d. can vanish along lines: robust colour limits
+            lim = dict(zip(('vmin', 'vmax'), np.nanpercentile(_field(mp, w)[0], [2., 98.])))
         plot_map(fit, planet, w, ax=ax, mp=mp, hotspot=w in ('median', 'temperature'),
-                 cmap='viridis' if w in ('sd', 'snr') else 'inferno', **(tb if 'temp' in w else {}))
-        ax.set_title({'median': 'Median map', 'sd': 'Uncertainty', 'snr': 'Median / uncertainty',
+                 cmap='viridis' if w in ('sd', 'snr') else 'inferno', **lim, **(tb if 'temp' in w else {}))
+        ax.set_title({'median': 'Median temperature' if temp else 'Median map', 'sd': 'Uncertainty',
+                      'snr': 'Median / uncertainty',
                       'temperature': 'Brightness temperature'}[w], fontsize=10)
     fig.tight_layout()
     return fig

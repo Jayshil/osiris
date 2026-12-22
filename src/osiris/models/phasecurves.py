@@ -14,7 +14,9 @@ the substellar point shows up before the eclipse.
   homogeneous or a two-region sphere (Heng, Morris & Kitzmann 2021), as in kelp
   (``kelp.jax.reflected_phase_curve`` and ``reflected_phase_curve_inhomogeneous``).
 * :func:`kelp_thermal_grid`: kelp's thermal phase curve (``thermal_phase_curve``:
-  the temperature map of Morris et al. 2022 integrated over the band).
+  the temperature map of Morris et al. 2022, :func:`kelp_temperature`, integrated over
+  the band); :func:`kelp_albedo_redistribution`: the Bond albedo and heat redistribution
+  efficiency of that map (kelp ``Model.albedo_redist``).
 * :func:`hu_reflection_phase`, :func:`hu_thermal_grid`, :func:`hu_boundaries`: Hu
   et al. (2015): a Lambert sphere with a darker longitude band, and the
   Cowan & Agol (2011) rotating photosphere for the thermal emission;
@@ -37,6 +39,10 @@ Differences from kelp (whose code these functions follow):
   flux at the data is interpolated (cubic Hermite with spectral derivatives).
 * The band-integrated Planck function is interpolated from a table in
   temperature, built once per filter (:func:`band_planck_table`).
+* The Bond albedo and the redistribution efficiency are integrals over the sphere by
+  Gauss-Legendre quadrature, and the efficiency is the ratio of the area-weighted mean
+  ``T^4`` of the night and day hemispheres (kelp: of the means over its grid points,
+  which are uniform in colatitude, so that the poles count as much as the equator).
 
 kelp: Copyright (c) 2020, Brett M. Morris, BSD 3-clause licence
 (https://github.com/bmorris3/kelp, ``kelp/jax/jax.py`` at commit 0b17e73),
@@ -52,7 +58,8 @@ import jax.numpy as jnp
 __all__ = ['phase_angle', 'lambertian', 'lambert_phase_function', 'homogeneous_reflection',
            'inhomogeneous_reflection', 'inhomogeneous_reflection_g', 'inhomogeneous_sobolev', 'g_from_ag',
            'ag_from_g', 'integral_phase',
-           'albedos_from_kipping', 'longitudes_from_kipping', 'band_planck_table', 'band_planck', 'kelp_thermal_grid', 'periodic_interp',
+           'albedos_from_kipping', 'longitudes_from_kipping', 'band_planck_table', 'band_planck', 'kelp_h11', 'kelp_temperature', 'kelp_thermal_grid',
+           'kelp_albedo_redistribution', 'periodic_interp',
            'hu_reflection_phase', 'hu_phase_integral', 'hu_profile', 'hu_boundaries', 'hu_cloud_level',
            'hu_cloud_intervals', 'hu_cloud_reflection', 'hu_cloud_phase_integral', 'hu_band_intervals',
            'hu_thermal', 'hu_thermal_grid', 'PHASE_GRID', 'H_PLANCK', 'C_LIGHT', 'K_BOLTZMANN']
@@ -445,26 +452,68 @@ def _hemisphere_nodes():
 # ----------------------------------------------------------------------
 # kelp thermal phase curve (Morris et al. 2022)
 # ----------------------------------------------------------------------
+def kelp_h11(lat, lon, hotspot_offset, omega_drag, alpha, c11):
+    """kelp's ``h_11`` term of the temperature map (``h_ml_sum`` with ``l = m = 1``) at
+    latitude ``lat`` and longitude ``lon`` (radians, broadcast together; longitude 0 at
+    the substellar point, positive towards the sub-observer point before the eclipse,
+    i.e. east). ``hotspot_offset`` in radians, kelp's sign: positive moves the hot spot
+    west (the phase curve peaks after the eclipse)."""
+    mu = jnp.sin(lat)                             # cos(colatitude)
+    tmu = alpha * mu
+    pref = c11 / (omega_drag ** 2 * alpha ** 4 + 1.) * jnp.exp(-0.5 * tmu ** 2)
+    H1, H2 = 2. * tmu, 4. * tmu ** 2 - 2.
+    phi = lon + 0.5 * jnp.pi + hotspot_offset
+    return pref * mu * H1 * jnp.cos(phi) + pref * alpha * omega_drag * (tmu * H1 - H2) * jnp.sin(phi)
+
+
+def kelp_temperature(lat, lon, hotspot_offset, omega_drag, alpha, c11, teff, a, fprime):
+    """kelp's temperature map (K): ``T = f T_s a^-1/2 (1 + h_11)`` (:func:`kelp_h11`;
+    ``a`` in stellar radii, ``f``: ``fprime``, which holds kelp's greenhouse factor and
+    ``(1 - A_B)^1/4``)."""
+    return fprime * teff / jnp.sqrt(a) * (1. + kelp_h11(lat, lon, hotspot_offset, omega_drag, alpha, c11))
+
+
 def kelp_thermal_grid(hotspot_offset, omega_drag, alpha, c11, teff, a, p, fprime, table):
     """kelp's thermal phase curve (``thermal_phase_curve`` with ``A_B = 0``, as juliet
     calls it) on :data:`PHASE_GRID`: the flux of the planet relative to the star.
 
-    The temperature map is ``T = f T_s a^-1/2 (1 + h_11(theta, phi + pi/2 + offset))``
-    (``hotspot_offset`` in radians, ``a`` in stellar radii, ``f``: ``fprime``); its band
-    flux, weighted by the projected area, is integrated over the visible hemisphere. The
-    sub-observer longitude at phase angle ``xi`` is ``-xi``."""
+    The band flux of the temperature map (:func:`kelp_temperature`), weighted by the
+    projected area, is integrated over the visible hemisphere. The sub-observer longitude
+    at phase angle ``xi`` is ``-xi``."""
     u, wu, lat, wlat = _hemisphere_nodes()
-    mu = jnp.asarray(np.sin(lat))                 # cos(colatitude)
-    tmu = alpha * mu
-    pref = c11 / (omega_drag ** 2 * alpha ** 4 + 1.) * jnp.exp(-0.5 * tmu ** 2)
-    H1, H2 = 2. * tmu, 4. * tmu ** 2 - 2.
-    A = pref * mu * H1
-    B = pref * alpha * omega_drag * (tmu * H1 - H2)
-    phi = jnp.asarray(u)[None, :] - jnp.asarray(PHASE_GRID)[:, None] + 0.5 * jnp.pi + hotspot_offset
-    h = A * jnp.cos(phi)[..., None] + B * jnp.sin(phi)[..., None]
-    T = fprime * teff / jnp.sqrt(a) * (1. + h)
+    lon = jnp.asarray(u)[None, :, None] - jnp.asarray(PHASE_GRID)[:, None, None]
+    T = kelp_temperature(jnp.asarray(lat)[None, None, :], lon, hotspot_offset, omega_drag, alpha, c11,
+                         teff, a, fprime)
     integral = jnp.einsum('gul,u,l->g', band_planck(table, T), jnp.asarray(wu), jnp.asarray(wlat))
     return p ** 2 * integral / (jnp.pi * band_planck(table, teff))
+
+
+def kelp_albedo_redistribution(hotspot_offset, omega_drag, alpha, c11, fprime, nodes=48):
+    """Bond albedo and heat redistribution efficiency of kelp's temperature map (kelp
+    ``Model.albedo_redist``), from the energy balance of a planet without internal heat:
+
+    ``A_B = 1 - (a/R*)^2 int T^4 dOmega / (pi T_s^4) = 1 - f^4 int (1 + h_11)^4 dOmega / pi``
+
+    (``f``: ``fprime``; 0 for a uniform map with ``f = 2^-1/2``), and
+    ``epsilon = <T^4>_night / <T^4>_day``, the ratio of the area-weighted means over the
+    hemispheres centred on the antistellar and substellar points (0: no heat reaches the
+    nightside, 1: uniform). Negative temperatures count as 0, as in the phase curve.
+    Gauss-Legendre quadrature with ``nodes`` nodes in ``sin(latitude)`` and in longitude
+    on each hemisphere. The parameters broadcast together; returns ``(A_B, epsilon)`` of
+    their shape."""
+    x, w = np.polynomial.legendre.leggauss(nodes)
+    lat = jnp.asarray(np.arcsin(x))[:, None]                 # dOmega = d(sin lat) d lon
+    lon = jnp.asarray(0.5 * np.pi * x)[None, :]
+    wgt = jnp.asarray(np.outer(w, 0.5 * np.pi * w))
+    pars = [jnp.asarray(v, float)[..., None, None] for v in (hotspot_offset, omega_drag, alpha, c11)]
+    fprime = jnp.asarray(fprime, float)
+
+    def power(lon):
+        h = kelp_h11(lat, lon, *pars)
+        return jnp.sum(wgt * jnp.maximum(1. + h, 0.) ** 4, axis=(-2, -1))
+
+    day, night = power(lon), power(lon + jnp.pi)
+    return 1. - fprime ** 4 * (day + night) / jnp.pi, night / day
 
 
 # ----------------------------------------------------------------------

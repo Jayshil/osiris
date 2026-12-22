@@ -58,7 +58,7 @@ import re
 
 import numpy as np
 
-__all__ = ['EclipseMap', 'EigenMap', 'MapCube', 'lognormal_prior', 'scale_map_priors', 'default_npix', 'fibonacci_grid',
+__all__ = ['EclipseMap', 'EigenMap', 'MapCube', 'TemperatureMapPosterior', 'lognormal_prior', 'scale_map_priors', 'default_npix', 'fibonacci_grid',
            'expand_pixel_priors', 'expand_map_priors', 'eigen_basis', 'MapPosterior', 'map_from_fit',
            'brightness_temperature']
 
@@ -754,6 +754,67 @@ class MapPosterior:
         ratio = self.maps[idx] / (self.p[idx, None, None] ** 2)
         return brightness_temperature(ratio, wave, response=response, teff_star=teff_star,
                                       stellar_flux=stellar_flux)
+
+
+class TemperatureMapPosterior:
+    """Posterior of the temperature map of kelp's thermal phase curve (from
+    :meth:`osiris.fit.temperature_map`), for the map plots of :mod:`osiris.mapplots`.
+
+    Attributes
+    ----------
+    params : ndarray
+        ``(ndraw, 7)``: ``hotspot_offset`` (radians, kelp's sign), ``omega_drag``,
+        ``alpha``, ``c11``, ``teff`` (K), ``a`` (stellar radii) and ``fprime`` per draw
+        (:func:`osiris.models.phasecurves.kelp_temperature`).
+    lat, lon : ndarray
+        The grid (degrees; longitude 0 at the substellar point, positive east).
+    maps : ndarray
+        ``(ndraw, nlat, nlon)`` temperatures (K).
+    quantities : dict
+        Per draw: ``hotspot_lon``, ``hotspot_lat`` (degrees, the hottest point, to 0.05
+        degree), ``tmax``, ``tmin`` (K), and the Bond albedo ``Ab`` and heat
+        redistribution efficiency ``eps`` of the map
+        (:func:`osiris.models.phasecurves.kelp_albedo_redistribution`).
+    """
+
+    #: the maps are temperatures (K), not map values in stellar-flux units
+    temperature = True
+
+    def __init__(self, params, step=2.):
+        import jax
+        import jax.numpy as jnp
+        from .models.phasecurves import kelp_albedo_redistribution, kelp_temperature
+        self.params = np.atleast_2d(np.asarray(params, float))
+        self.lat, self.lon = _grid(step)
+        LA, LO = (jnp.asarray(np.radians(v)) for v in np.meshgrid(self.lat, self.lon, indexing='ij'))
+        chunks = np.array_split(self.params, max(1, -(-len(self.params) // 100)))
+        grid = jax.jit(jax.vmap(lambda q: kelp_temperature(LA, LO, *q)))
+        self.maps = np.concatenate([np.asarray(grid(jnp.asarray(c))) for c in chunks])
+        # the hot spot: the grid maximum, refined on a 0.05-degree grid around it
+        nd = len(self.maps)
+        i = np.argmax(self.maps.reshape(nd, -1), axis=1)
+        la0, lo0 = self.lat[i // self.lon.size], self.lon[i % self.lon.size]
+        d = np.arange(-step, step + 1e-9, 0.05)
+        dla, dlo = (jnp.asarray(np.radians(v.ravel())) for v in np.meshgrid(d, d, indexing='ij'))
+        local = jax.jit(jax.vmap(lambda q, la, lo: kelp_temperature(jnp.clip(la + dla, -0.5 * np.pi, 0.5 * np.pi),
+                                                                     lo + dlo, *q)))
+        T = np.concatenate([np.asarray(local(jnp.asarray(c), jnp.asarray(np.radians(la)), jnp.asarray(np.radians(lo))))
+                            for c, la, lo in zip(chunks, np.array_split(la0, len(chunks)),
+                                                 np.array_split(lo0, len(chunks)))])
+        k = np.argmax(T, axis=1)
+        dl = np.meshgrid(d, d, indexing='ij')
+        ab, eps = jax.jit(jax.vmap(lambda q: kelp_albedo_redistribution(q[0], q[1], q[2], q[3], q[6])))(
+            jnp.asarray(self.params))
+        self.quantities = dict(hotspot_lat=np.clip(la0 + dl[0].ravel()[k], -90., 90.),
+                               hotspot_lon=(lo0 + dl[1].ravel()[k] + 180.) % 360. - 180.,
+                               tmax=T[np.arange(nd), k], tmin=self.maps.reshape(nd, -1).min(axis=1),
+                               Ab=np.asarray(ab), eps=np.asarray(eps))
+
+    def median_map(self):
+        return np.median(self.maps, axis=0)
+
+    def sd_map(self):
+        return np.std(self.maps, axis=0)
 
 
 def _planck(wave_um, T):

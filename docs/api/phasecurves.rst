@@ -12,6 +12,9 @@ fit switches them on through its priors; these are for using the models directly
 .. autofunction:: osiris.models.phasecurves.homogeneous_reflection
 .. autofunction:: osiris.models.phasecurves.inhomogeneous_reflection
 .. autofunction:: osiris.models.phasecurves.kelp_thermal_grid
+.. autofunction:: osiris.models.phasecurves.kelp_temperature
+.. autofunction:: osiris.models.phasecurves.kelp_h11
+.. autofunction:: osiris.models.phasecurves.kelp_albedo_redistribution
 .. autofunction:: osiris.models.phasecurves.band_planck_table
 .. autofunction:: osiris.models.phasecurves.hu_profile
 .. autofunction:: osiris.models.phasecurves.hu_reflection_phase

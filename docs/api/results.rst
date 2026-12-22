@@ -2,9 +2,9 @@ Results
 =======
 
 .. autoclass:: osiris.fit
-   :members: values, summary, report, diagnostics, posteriors, noise, residuals,
+   :members: values, summary, derived_samples, report, diagnostics, posteriors, noise, residuals,
              rv_noise, rv_residuals, model_comparison, plots, phase_curve,
-             phase_curve_samples, planet_map, select_eigenmap, eigen_reference, load,
+             phase_curve_samples, planet_map, temperature_map, thermal_map_datasets, select_eigenmap, eigen_reference, load,
              evaluator
    :inherited-members:
 

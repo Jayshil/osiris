@@ -297,6 +297,18 @@ def test_phase_curve_plots(tmp_path):
     # the phase-curve panel shows the phase curve (3000 ppm), not the 10000 ppm transit:
     # its binned points inside the transit do not set the y-limits
     assert ax3.get_ylim()[0] > -3000.
+    # derived=True: the derived quantities after the fitted parameters (not fp again in ppm)
+    nfit = sum(np.ndim(v) == 1 for k, v in fo.results.posteriors['posterior_samples'].items()
+               if k != 'loglike')
+    der = fo.derived_samples()
+    assert not any(k.startswith('index__') for k in der)       # all on every draw
+    assert {'depth_p1_ppm', 'fp_p1_ppm', 'inc_p1', 'pcamp_p1_ppm', 'pcoffset_p1_deg'} <= set(der)
+    fig = pl.plot_corner(derived=True, save=False)
+    assert len(fig.axes) == (nfit + len(der) - 1) ** 2
+    fig = pl.plot_corner(param_list=['p_p1', 'depth_p1_ppm', 'pcoffset_p1_deg'], derived=True, save=False)
+    assert len(fig.axes) == 9
+    assert [a.get_xlabel() for a in fig.axes[6:]] == ['p_p1', 'depth_p1 [ppm]', 'pcoffset_p1 [deg]']
+    assert len(pl.plot_corner(save=False).axes) == nfit ** 2
     plt.close('all')
 
 

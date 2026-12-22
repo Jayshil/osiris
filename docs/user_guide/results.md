@@ -42,7 +42,9 @@ parameter, and derived rows (kind `derived`):
   omega from their other parametrisations;
 - eclipse depths in ppm (`fp_p1_MIRI_ppm`);
 - phase-curve quantities: dayside and nightside flux, maximum, minimum, amplitude, and the
-  offsets of maximum and minimum ({doc}`05_eclipses_phase_curves`);
+  offsets of maximum and minimum, and the albedos of the physical models (for kelp's
+  thermal emission the Bond albedo and heat redistribution efficiency;
+  {doc}`05_eclipses_phase_curves`);
 - map quantities: hot-spot position, dayside and nightside flux ({doc}`06_eclipse_maps`);
 - transit times of TTV fits ({doc}`10_ttvs_and_functions`).
 
@@ -62,6 +64,13 @@ b_fday = b[d['index__fday_p1_MIRI_ppm']]      # at the positions index__<name>
 A quantity without an `index__<name>` has one value per posterior draw, in the order of
 `results.posteriors['posterior_samples']`. Physical phase curves use 4000 draws and maps
 use 2000; when the fit has more draws than that, the file also stores `index__<name>`.
+`results.derived_samples()` returns the same dict without reading the file;
+`results.derived_samples(nsamples=500)` computes the phase curves and maps on the same
+500 draws.
+
+`results.plots().plot_corner(derived=True)` adds the derived quantities to the corner
+plot, after the fitted parameters. When the fit has physical phase curves or maps, every
+panel shows the plots' `N` draws, so all parameters come from the same draws.
 The evidence of a nested-sampling or SMC fit is in `results.results.lnZ` and
 `results.results.lnZerr`, and in `results.posteriors`.
 
@@ -124,8 +133,8 @@ models of `N` posterior draws, computed once.
 | `plot_rv` | RV time series and every planet's folded orbit |
 | `full_model_rv` | each RV instrument with its full model and residuals |
 | `phase_folded_rv` | each planet's Keplerian, everything else removed |
-| `plot_corner` | corner plot (needs `corner`) |
-| `plot_map`, `plot_map_summary`, `plot_disk`, `plot_hotspot`, `plot_lon_profile`, `plot_eclipse_signal` | planet maps |
+| `plot_corner` | corner plot (needs `corner`); `derived=True` adds the derived quantities of `summary()` |
+| `plot_map`, `plot_map_summary`, `plot_disk`, `plot_hotspot`, `plot_lon_profile`, `plot_eclipse_signal` | planet maps; `plot_map` and `plot_map_summary` also show the temperature map of a kelp thermal phase curve |
 
 Every method returns its figures and axes, for you to adjust, and takes `save=True` to
 write PNG files (200 dpi) into the output folder. The figures are ordinary Matplotlib

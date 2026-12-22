@@ -186,6 +186,41 @@ def test_kelp_thermal_quadrature_converged():
     assert 0. < pc.PHASE_GRID[np.argmax(F)] < np.radians(40.)
 
 
+def test_kelp_albedo_redistribution():
+    """kelp's temperature map (h_11 as kelp's h_ml), and its Bond albedo and redistribution
+    efficiency: 0 and 1 for a uniform map with f = 2^-1/2; A_B as kelp's albedo_redist and
+    epsilon as the area-weighted hemisphere means, both from fine grids."""
+    assert np.allclose(pc.kelp_albedo_redistribution(0.3, 4.5, 0.6, 0., 2 ** -0.5), (0., 1.), atol=1e-12)
+    a = {k: KELP_THERMAL[k] for k in ('hotspot_offset', 'omega_drag', 'alpha', 'c11')}
+
+    def h_ml(theta, phi):                   # kelp's h_11 (theta: colatitude)
+        return np.asarray(kelp.h_ml_sum_theano(a['hotspot_offset'], a['omega_drag'], a['alpha'], theta, phi,
+                                               a['c11']))
+    th2, ph2 = np.meshgrid(np.linspace(0.01, np.pi - 0.01, 37), np.linspace(-np.pi, np.pi, 73))
+    hk = h_ml(th2, ph2)
+    assert np.allclose(pc.kelp_h11(np.pi / 2 - th2, ph2, **a), hk, rtol=0, atol=1e-7)   # kelp: float32 pi
+    n = 600
+    lat = (np.arange(n) + 0.5) / n * np.pi - np.pi / 2
+    lon = (np.arange(2 * n) + 0.5) / n * np.pi - np.pi
+    LA, LO = np.meshgrid(lat, lon, indexing='ij')
+    t4 = (1. + np.asarray(pc.kelp_h11(LA, LO, **a))) ** 4 * np.cos(LA)
+    day = np.abs(LO) < np.pi / 2
+    for f in (2 ** -0.5, 0.6):
+        ab, eps = pc.kelp_albedo_redistribution(**a, fprime=f)
+        assert abs(ab - (1. - f ** 4 * t4.sum() * (np.pi / n) ** 2 / np.pi)) < 1e-5
+        assert abs(eps - t4[~day].sum() / t4[day].sum()) < 1e-5
+        # kelp's albedo_redist (kelp/core.py) on its grid, temperatures in units of T_s a^-1/2
+        th = np.linspace(0, np.pi, 400)
+        ph = np.linspace(-2 * np.pi, 2 * np.pi, 1600)
+        T2, P2 = np.meshgrid(th, ph)
+        T = f * (1. + h_ml(T2, P2))
+        total = np.trapezoid(np.trapezoid(T ** 4 * np.sin(T2) * (P2 > 0), th, axis=1), ph)
+        assert abs(ab - (1. - total / np.pi)) < 2e-5
+    # the phase curve is the band flux of this map: its maximum faces the hot spot
+    assert np.isclose(float(pc.kelp_temperature(0., 0., **a, teff=5000., a=4., fprime=0.7)),
+                      0.7 * 2500. * (1. + float(pc.kelp_h11(0., 0., **a))))
+
+
 def _hu_reference_profile(eps):
     """Periodic solution of dP/dxi = (max(cos xi, 0) - P^4) / eps with scipy (Radau), as a
     function of xi (any xi; eps < 0: the mirror image; eps = 0: max(cos xi, 0)^1/4)."""
@@ -1026,6 +1061,25 @@ def test_fit_summary_and_reload(tmp_path):
     for k in ('fday', 'fnight', 'fmax', 'fmin', 'pcamp'):
         assert f'{k}_p1_CH_ppm' in rows
     assert {'pcoffset_p1_CH_deg', 'pcoffmin_p1_CH_deg', 'lambert_Ab_p1_CH'} <= rows
+    # kelp thermal: Bond albedo and redistribution efficiency of the temperature map, per draw
+    assert {'kelpth_Ab_p1_CH', 'kelpth_eps_p1_CH'} <= rows
+    v = {k: res.values(f'{k}_p1') for k in ('hotspotoff', 'wdrag', 'alpha', 'cml11', 'fprime')}
+    assert v['cml11'].size == res.results.nkept and v['wdrag'].size == 1
+    ab, eps = pc.kelp_albedo_redistribution(np.radians(v['hotspotoff']), v['wdrag'], v['alpha'], v['cml11'],
+                                            v['fprime'])
+    with np.load(tmp_path / 'fit' / 'derived_samples.npz') as f:
+        np.testing.assert_allclose(f['kelpth_Ab_p1_CH'], ab, rtol=1e-10, atol=1e-12)
+        np.testing.assert_allclose(f['kelpth_eps_p1_CH'], eps, rtol=1e-10)
+    # its temperature map: the draws of the evaluator; the hot spot on the side of the
+    # phase-curve maximum (kelp's positive offset: west, after the eclipse)
+    tm = res.temperature_map(nsamples=50)
+    assert tm.maps.shape == (50, 90, 180) and res.temperature_map(nsamples=50) is tm
+    np.testing.assert_allclose(tm.quantities['Ab'], ab[res.evaluator.draw_index(50)], rtol=1e-10, atol=1e-12)
+    lon = np.median(tm.quantities['hotspot_lon'])
+    assert lon < 0 and np.median(tab[tab['name'] == 'pcoffset_p1_CH_deg']['median']) < 0
+    assert np.all(tm.quantities['tmax'] >= tm.maps.max(axis=(1, 2)) - 1e-9)
+    with pytest.raises(ValueError, match='no kelp thermal'):
+        res.temperature_map('p2')
     s = res.phase_curve_samples('p1', 'CH', nsamples=50)
     assert s['flux'].shape == (720, 50) and np.all(s['fmax'] >= s['fday'])
     # derived_samples.npz: the draws of the derived rows; a subset of the draws has its index
@@ -1040,6 +1094,28 @@ def test_fit_summary_and_reload(tmp_path):
     sub = res._phase_curve_draws(nsamples=n // 2)
     assert all(len(r) == 3 and np.size(r[1]) == n // 2 and r[2].shape == (n // 2,) for r in sub)
     np.testing.assert_allclose(sub[0][1], res.phase_curve_samples('p1', 'CH', nsamples=n // 2)['fday'] * 1e6)
+    # the corner plot with the derived quantities: every panel on the plots' 50 draws
+    import matplotlib
+    matplotlib.use('Agg')
+    der = res.derived_samples(nsamples=50)
+    np.testing.assert_array_equal(der['index__fday_p1_CH_ppm'], idx)
+    nfit = sum(np.ndim(v) == 1 for k, v in res.results.posteriors['posterior_samples'].items()
+               if k != 'loglike')
+    nder = sum(not k.startswith('index__') for k in der)
+    pl = res.plots(N=50)
+    fig = pl.plot_corner(derived=True, save=False)
+    assert len(fig.axes) == (nfit + nder) ** 2
+    # the map plots of the kelp temperature map
+    fig = pl.plot_map_summary(save=True)
+    assert os.path.isfile(tmp_path / 'fit' / 'map_summary_p1.png') and len(fig.axes) == 6   # 3 maps, 3 colorbars
+    assert pl.map_posterior('p1') is res.temperature_map(nsamples=50)
+    ax = pl.plot_map(what='sd', projection='rect')
+    assert ax.collections[0].get_array().max() > 0.
+    with pytest.raises(ValueError, match='needs an eclipse map'):
+        pl.plot_disk()
+    with pytest.raises(ValueError, match='temperature map already'):
+        pl.plot_map_summary(wave=np.linspace(0.5, 0.8, 20), teff_star=6000.)
+    matplotlib.pyplot.close('all')
     back = _quiet(osiris.fit.load, str(tmp_path / 'fit'))
     assert set(back.dataset.filters) == {'CH'}
     np.testing.assert_array_equal(back.dataset.filters['CH'][0], _filter()[0])

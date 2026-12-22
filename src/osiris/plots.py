@@ -113,8 +113,9 @@ class Plots(object):
         GP mean and 68% band at the posterior medians.
     plot_fake_allan_deviation(instruments=None, binmax=10, method='pipe', timeunit=None)
         Noise of the light-curve residuals against bin size.
-    plot_corner(planet_only=False, param_list=None, save=True)
-        Corner plot of the posteriors (needs ``corner``).
+    plot_corner(planet_only=False, param_list=None, save=True, derived=False)
+        Corner plot of the posteriors (needs ``corner``), optionally with the derived
+        quantities of the summary.
     plot_map, plot_map_summary, plot_disk, plot_hotspot, plot_lon_profile, plot_eclipse_signal
         Planet maps (:mod:`osiris.mapplots`), from one map posterior of ``N`` draws.
 
@@ -625,7 +626,7 @@ class Plots(object):
         return figs_all, axs_all, binsize_all, noise_all, white_noise_all
 
     @styled
-    def plot_corner(self, planet_only=False, param_list=None, save=True):
+    def plot_corner(self, planet_only=False, param_list=None, save=True, derived=False):
         """Corner plot of the posteriors (needs ``corner``).
 
         Parameters
@@ -633,16 +634,35 @@ class Plots(object):
         planet_only : bool
             Planet parameters only (with ``q1``/``q2`` and ``rho``).
         param_list : list of str or None
-            Only these parameters.
+            Only these parameters (fitted or, with ``derived``, derived names).
         save : bool
             Save as ``<out_folder>/corner_plot.png``.
+        derived : bool
+            Also plot the derived quantities of the summary
+            (:meth:`osiris.fit.derived_samples`, in its units), after the fitted
+            parameters. Those of physical phase curves and maps come from ``N`` draws (the
+            draws of the other plots); with them, every parameter is plotted for those
+            draws. Eclipse depths ``fp_..._ppm`` are left out (the ``fp`` panels are in
+            ppm already), and so are ``ecc_`` and ``omega_`` when the plot derives them
+            from ``secosomega``/``sesinomega``.
 
         Returns
         -------
         fig : the corner figure.
         """
-        post_samps = self.ev.posteriors
+        post_samps = dict(self.ev.posteriors)
+        der = {}
+        if derived:
+            der = self.fit.derived_samples(nsamples=self.nsamps)
+            idx = next((v for k, v in der.items() if k.startswith('index__')), None)
+            der = {k: v for k, v in der.items() if not k.startswith('index__')
+                   and not (k.endswith('_ppm') and k[:-4] in post_samps)}
+            if idx is not None:          # the draws of the phase curves and maps
+                n = len(idx)
+                post_samps = {k: v[idx] if np.ndim(v) == 1 else v for k, v in post_samps.items()}
+                der = {k: v if v.size == n else v[idx] for k, v in der.items()}
         posteriors, labels, titles = [], [], []
+        shown = set()
         for i in post_samps.keys():
             if param_list is not None and i not in param_list:
                 continue
@@ -686,10 +706,26 @@ class Plots(object):
                 posteriors += [post_samps[i], s ** 2 + c ** 2, np.degrees(np.arctan2(s, c))]
                 labels += [i, 'e_' + pl, r'$\omega$_' + pl + ' [deg]']
                 titles += [par[0], 'e', r'$\omega$']
+                shown |= {'ecc_' + pl, 'omega_' + pl}
             else:
                 posteriors.append(post_samps[i])
                 labels.append('_'.join(par[0:3]) + '_et al.' if len(par) > 3 else i)
                 titles.append(par[0])
+        for i, v in der.items():
+            if i in shown or (param_list is not None and i not in param_list):
+                continue
+            par = i.split('_')
+            if planet_only and not any(re.fullmatch(r'p\d+', q) for q in par):
+                continue
+            if par[0] in ('P', 't0', 'T') and len(par) > 1 and par[1][:1] == 'p':   # TTV times
+                ref = np.nanmedian(v) if par[0] == 'P' else np.floor(np.nanmedian(v))
+                posteriors.append(v - ref)
+                labels.append(f'{i} [{par[0]} $-$ {np.around(ref, 5):g} d]')
+            else:
+                unit = par[-1] if par[-1] in ('ppm', 'deg') else None
+                posteriors.append(v)
+                labels.append('_'.join(par[:-1]) + f' [{unit}]' if unit else i)
+            titles.append(par[0])
         if not posteriors:
             raise ValueError('No parameters to plot.')
         plt.rcParams.update({'font.size': 10., 'axes.labelsize': 'medium', 'xtick.labelsize': 'medium',
@@ -1233,40 +1269,57 @@ class Plots(object):
     # ------------------------------------------------------------------
     # Planet maps (osiris.mapplots)
     # ------------------------------------------------------------------
-    def map_posterior(self, planet='p1'):
+    def map_posterior(self, planet='p1', instrument=None):
         """The map posterior of ``planet`` (:meth:`osiris.fit.planet_map`, ``N`` draws on a
-        2-degree grid), computed once for all map plots."""
+        2-degree grid), computed once for all map plots. A planet without an eclipse map
+        but with a kelp thermal phase curve has its temperature map
+        (:meth:`osiris.fit.temperature_map` in dataset ``instrument``)."""
         if not hasattr(self, '_maps'):
             self._maps = {}
-        if planet not in self._maps:
-            if planet not in (self.fit.planet_maps or {}):
-                raise ValueError(f'This fit has no planet map of {planet}.')
-            self._maps[planet] = self.fit.planet_map(planet, nsamples=self.nsamps)
-        return self._maps[planet]
+        key = (planet, instrument)
+        if key not in self._maps:
+            if planet in (self.fit.planet_maps or {}):
+                self._maps[key] = self.fit.planet_map(planet, nsamples=self.nsamps)
+            elif self.fit.thermal_map_datasets(planet):
+                self._maps[key] = self.fit.temperature_map(planet, instrument, nsamples=self.nsamps)
+            else:
+                raise ValueError(f'This fit has no planet map of {planet} (an eclipse map or a kelp '
+                                 'thermal phase curve).')
+        return self._maps[key]
+
+    def _eclipse_map(self, planet, what):
+        mp = self.map_posterior(planet)
+        if getattr(mp, 'temperature', False):
+            raise ValueError(f'{what} needs an eclipse map; {planet} has a kelp temperature map '
+                             '(plot_map, plot_map_summary).')
+        return mp
 
     def _fig_of(self, out):
         return out if hasattr(out, 'savefig') else np.ravel(out)[0].figure
 
     @styled
-    def plot_map(self, planet='p1', what='median', save=False, **kw):
+    def plot_map(self, planet='p1', what='median', save=False, instrument=None, **kw):
         """One map of the posterior (:func:`osiris.mapplots.plot_map`): ``what`` =
         ``'median'``, ``'sd'``, ``'snr'``, ``'temperature'`` or ``'temperature_sd'`` (with
         ``wave``, ``response``, ``teff_star`` or ``stellar_flux``); ``kw``: its other
-        options (``projection``, ``hotspot``, ``contours``, ``cmap``, ...). Saved as
+        options (``projection``, ``hotspot``, ``contours``, ``cmap``, ...). For a kelp
+        temperature map, ``instrument`` names its dataset when several have one. Saved as
         ``map_<what>_<planet>.png``. Returns the axes."""
         from . import mapplots
-        ax = mapplots.plot_map(self.fit, planet, what=what, mp=self.map_posterior(planet), **kw)
+        ax = mapplots.plot_map(self.fit, planet, what=what, mp=self.map_posterior(planet, instrument), **kw)
         if save:
             self._save(ax.figure, f'map_{what}_{planet}.png')
         return ax
 
     @styled
-    def plot_map_summary(self, planet='p1', save=False, **tb):
+    def plot_map_summary(self, planet='p1', save=False, instrument=None, **tb):
         """Median map, its standard deviation and median/sd, and the brightness
         temperature when ``tb`` (``wave``, ``teff_star`` or ``stellar_flux``, ...) is given
-        (:func:`osiris.mapplots.plot_map_summary`). Saved as ``map_summary_<planet>.png``."""
+        (:func:`osiris.mapplots.plot_map_summary`). For a kelp thermal phase curve: the
+        median temperature map, its standard deviation and median/sd (``instrument``: its
+        dataset, when several have one). Saved as ``map_summary_<planet>.png``."""
         from . import mapplots
-        fig = mapplots.plot_map_summary(self.fit, planet, mp=self.map_posterior(planet), **tb)
+        fig = mapplots.plot_map_summary(self.fit, planet, mp=self.map_posterior(planet, instrument), **tb)
         if save:
             self._save(fig, f'map_summary_{planet}.png')
         return fig
@@ -1276,7 +1329,7 @@ class Plots(object):
         """The median map as the observer sees it at several orbital phases
         (:func:`osiris.mapplots.plot_disk`). Saved as ``map_disk_<planet>.png``."""
         from . import mapplots
-        fig = mapplots.plot_disk(self.fit, planet, phases=phases, mp=self.map_posterior(planet), cmap=cmap)
+        fig = mapplots.plot_disk(self.fit, planet, phases=phases, mp=self._eclipse_map(planet, 'plot_disk'), cmap=cmap)
         if save:
             self._save(fig, f'map_disk_{planet}.png')
         return fig
@@ -1286,7 +1339,7 @@ class Plots(object):
         """Posterior of the hot-spot position (:func:`osiris.mapplots.plot_hotspot`). Saved
         as ``map_hotspot_<planet>.png``. Returns the axes."""
         from . import mapplots
-        ax = mapplots.plot_hotspot(self.fit, planet, mp=self.map_posterior(planet), ax=ax, color=color,
+        ax = mapplots.plot_hotspot(self.fit, planet, mp=self._eclipse_map(planet, 'plot_hotspot'), ax=ax, color=color,
                                    label=label)
         if save:
             self._save(ax.figure, f'map_hotspot_{planet}.png')
@@ -1297,7 +1350,7 @@ class Plots(object):
         """Latitude-averaged map against longitude (:func:`osiris.mapplots.plot_lon_profile`).
         Saved as ``map_lon_profile_<planet>.png``. Returns the axes."""
         from . import mapplots
-        ax = mapplots.plot_lon_profile(self.fit, planet, mp=self.map_posterior(planet), ax=ax, color=color,
+        ax = mapplots.plot_lon_profile(self.fit, planet, mp=self._eclipse_map(planet, 'plot_lon_profile'), ax=ax, color=color,
                                        label=label)
         if save:
             self._save(ax.figure, f'map_lon_profile_{planet}.png')

@@ -1342,3 +1342,41 @@ The row helpers return draws instead of rows (`_catwoman_draws`, `_phase_curve_d
 `MapPosterior.quantities` (same percentiles as `MapPosterior.summary`). Tests in
 `test_fit_recovers_and_reloads`, the phase-curve `test_fit_summary_and_reload` and the emap
 fit test: every derived row's median equals the median of its saved draws.
+
+Corner plot (2026-12-22): the derived draws now come from a public
+`fit.derived_samples(nsamples=None)` (the dict of `derived_samples.npz`; an int gives the
+physical phase curves and maps the same draws and one index). `summary` takes its quantiles
+from it, with the same row order as before. `Plots.plot_corner(derived=True)` appends the
+derived quantities, labelled with their unit (`depth_p1 [ppm]`); with phase curves or maps
+it uses the plots' `N` draws for every panel. Left out: `fp_..._ppm` (the `fp` panels are
+in ppm already), and `ecc_`/`omega_` when the plot derives them from
+`secosomega`/`sesinomega`. TTV times `T_`, `P_`, `t0_` are offset like the fitted `P_`, `t0_`.
+`param_list` takes derived names too. Tests in `test_phase_curve_plots` (every draw) and
+the phase-curve `test_fit_summary_and_reload` (a subset of the draws).
+
+### 3.19 kelp thermal: Bond albedo, redistribution, temperature map (2026-12-22)
+
+- `phase_curve_parameters` now reports `kelpth_Ab` and `kelpth_eps` for kelp's thermal
+  model (`phasecurves.kelp_albedo_redistribution`): kelp's `Model.albedo_redist`
+  (kelp/core.py at 0b17e73) with Gauss-Legendre quadrature (48 nodes in sin(lat), 48 in
+  longitude per hemisphere). `A_B = 1 - f'^4 int (1 + h_11)^4 dOmega / pi`, independent
+  of `T_eff` and `a`. `epsilon` is area-weighted; kelp averages its grid points, which
+  are uniform in colatitude (0.405 there against 0.363 here for the KELP_THERMAL
+  parameters). Negative temperatures count as 0, as in the phase curve. `A_B < 0` is
+  possible (with a hot spot `(1 + h)^4` averages to more than 1) and is reported as it is.
+- `kelp_h11` and `kelp_temperature` are the map that `kelp_thermal_grid` integrates (the
+  same function, so the map, `A_B`, `epsilon` and the phase curve cannot disagree);
+  `kelp_h11` agrees with kelp's `h_ml` to 1e-8 (kelp's float32 pi). Longitude 0 at the
+  substellar point, positive east; kelp's positive `hotspotoff` puts the hot spot west.
+- `fit.temperature_map(planet, instrument, nsamples=2000, step=2.)`:
+  `maps.TemperatureMapPosterior` (temperatures in K, hot spot refined to 0.05 degree,
+  `tmax`, `tmin`, `Ab`, `eps`), cached with the eclipse maps. `Plots.map_posterior`
+  falls back to it for a planet without an eclipse map; `plot_map` and
+  `plot_map_summary` show it (`instrument=` when several datasets have one; the
+  median/s.d. panel uses 2-98 percentile colours, since the s.d. vanishes along lines
+  where the parameters do not move the map). `plot_disk`, `plot_hotspot` and
+  `plot_lon_profile` raise for it.
+- Tests: `test_kelp_albedo_redistribution` (uniform map, kelp's `h_ml`, fine-grid
+  integrals, kelp's `albedo_redist` algorithm); `test_fit_summary_and_reload` (the
+  derived draws, the temperature map draws, the hot-spot sign against `pcoffset`, the
+  map plots).

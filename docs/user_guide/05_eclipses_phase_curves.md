@@ -160,8 +160,39 @@ Conventions:
   `kelpinh_g_...` (`kelpinh_Ag_...` with `gkelp`), `kelpinh_q_...`, `kelpinh_Ab_...`, `hu_Ag_...` (with
   clouds also `hu_r0_...`, `hu_r1_...`, `hu_xi1_..._deg`, `hu_xi2_..._deg`; with
   `tcfrac` `hu_tcond_...`; with `ra`, `rb` `hu_abond_...`, `hu_kappa_...`),
-  `hurefl_Ag_...`, `hurefl_Ab_...`. `results.phase_curve_samples('p1', 'CH')`
+  `hurefl_Ag_...`, `hurefl_Ab_...`. For kelp's thermal emission: `kelpth_Ab_...` and
+  `kelpth_eps_...`, the Bond albedo and heat redistribution efficiency of its
+  temperature map (below). `results.phase_curve_samples('p1', 'CH')`
   gives the phase curves of posterior draws over the orbit.
+
+### kelp's temperature map
+
+kelp's thermal model is a temperature map, `T = f' T_eff a^-1/2 (1 + h_11)`. The
+summary derives from it, as kelp's `Model.albedo_redist` does:
+
+- the Bond albedo, from the energy balance of a planet without internal heat:
+  `A_B = 1 - (a/R*)^2 int T^4 dOmega / (pi T_eff^4) = 1 - f'^4 int (1 + h_11)^4 dOmega / pi`.
+  A uniform map with `f' = 2^-1/2` gives 0. Because `(1 + h_11)^4` averages to more
+  than 1, a map with a hot spot and `f' = 2^-1/2` gives `A_B < 0`: the map radiates
+  more than the planet absorbs. The value is reported as it comes;
+- the heat redistribution efficiency `epsilon = <T^4>_night / <T^4>_day`, the
+  area-weighted means over the hemispheres centred on the antistellar and substellar
+  points: 0 when no heat reaches the nightside, 1 for a uniform planet.
+
+`results.temperature_map('p1')` gives the map for posterior draws
+(`osiris.maps.TemperatureMapPosterior`: `maps` in K on a 2-degree grid, and per draw
+the hot spot, `tmax`, `tmin`, `Ab`, `eps`), and the map plots show it:
+
+```python
+plots = results.plots()
+plots.plot_map_summary(save=True)        # median temperature, its s.d., median / s.d.
+plots.plot_map(what='median', projection='rect')
+```
+
+Longitudes are positive east, as for eclipse maps: kelp's `hotspotoff_p1 = 20` puts
+the hot spot at longitude -20. With kelp thermal curves in several datasets, give
+`instrument=`. A planet with an eclipse map shows that map instead. `plot_disk`,
+`plot_hotspot` and `plot_lon_profile` need an eclipse map.
 
 Differences from juliet and kelp (the models agree with juliet's Lambertian
 and kelp homogeneous reflection to 1e-8 of the flux in the tests):
@@ -181,6 +212,11 @@ and kelp homogeneous reflection to 1e-8 of the flux in the tests):
   computed at every phase of the data.
 - kelp counts the band twice at exactly full phase (a jump); osiris does not.
   Near the transit osiris avoids kelp's cancellation (1e-9 of the peak).
+- kelp's `albedo_redist` takes `epsilon` from the means of `T^4` over its grid points,
+  which are uniform in colatitude, so the poles count as much as the equator; osiris
+  weights by area (Gauss-Legendre over the sphere). The two differ: 0.36 (osiris)
+  against 0.41 (kelp) for `C_11 = 0.18`, `alpha = 0.6`, `omega_drag = 4.5`. `A_B` agrees
+  with kelp's to 2e-5.
 - the Hu et al. reflection boundaries come from `T0 P(xi)`, without the
   greenhouse factor (the clouds condense where the atmosphere is at its
   radiative-equilibrium temperature).
