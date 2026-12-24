@@ -58,29 +58,31 @@ instruments on Keck and on the GTC.
 ## Documentation
 
 The documentation is written for Read the Docs and built with Sphinx from
-[`docs/`](docs) (`pip install -e ".[docs]"`, then
+[`docs/`](https://github.com/Jayshil/osiris/tree/main/docs) (`pip install -e ".[docs]"`, then
 `sphinx-build -b html docs docs/_build/html`). On GitHub, start from:
 
-- [User guide](docs/user_guide/index.md): data and priors, the model, transits,
+- [User guide](https://github.com/Jayshil/osiris/blob/main/docs/user_guide/index.md): data and priors, the model, transits,
   radial velocities, joint fits, GPs, eclipses and phase curves, eclipse maps, TTVs
   and functions of your own, results, samplers and evidence, checkpoints, GPUs and
   many fits at once, every parameter name, troubleshooting.
-- [Tutorials](docs/tutorials/index.md): notebooks on synthetic data, with their outputs.
-- [Coming from juliet](docs/juliet.md): what is the same and what differs.
-- [Examples](examples/README.md): the tutorials as scripts, a few minutes each.
+- [Tutorials](https://github.com/Jayshil/osiris/blob/main/docs/tutorials/index.md): notebooks on synthetic data, with their outputs.
+- [Coming from juliet](https://github.com/Jayshil/osiris/blob/main/docs/juliet.md): what is the same and what differs.
+- [Examples](https://github.com/Jayshil/osiris/blob/main/examples/README.md): the tutorials as scripts, a few minutes each.
 
 ## Install
 
 ```bash
 conda create -n osiris python=3.13
 conda activate osiris
-pip install -e ".[plots]"          # from a clone; [test] adds the reference packages
+pip install "osiris-exo[plots]"
 ```
 
-For GPUs also `pip install "jax[cuda12]"`. The package will be `osiris-exo` on
-PyPI (not released yet); import it as `import osiris`.
+osiris needs Python 3.12 or later. The package is `osiris-exo` on PyPI (`osiris` there is
+another project); import it as `import osiris`. For GPUs also `pip install "jax[cuda12]"`.
+To work on the code, install a clone with `pip install -e ".[plots,test]"` (`test` adds
+the reference packages).
 
-**Status:** in development (0.1.0.dev0). The models and samplers come from the
+**Status:** first release (0.1.0). The models and samplers come from the
 JAX back end of [jstark](https://github.com/Jayshil/jstark) and are tested
 against juliet, batman, catwoman, radvel, celerite, george and dynesty.
 
@@ -97,4 +99,7 @@ george and dynesty, and are skipped when those are not installed.
 
 ## Licence
 
-GPL-3.0-or-later.
+GPL-3.0-or-later. Parts of osiris come from [juliet](https://github.com/nespinoza/juliet)
+(MIT), [kelp](https://github.com/bmorris3/kelp) (BSD-3) and
+[pycheops](https://github.com/pmaxted/pycheops) (GPL-3.0-or-later); their notices are in
+[`licenses/`](https://github.com/Jayshil/osiris/tree/main/licenses).

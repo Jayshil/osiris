@@ -171,8 +171,8 @@ class fit(MapFit):
                 res = self._extension(full['nsamples'])
                 self._write_inputs(fingerprint)
                 return res
+            res = self._existing_results(full)      # its errors before the record is rewritten
             self._write_inputs(fingerprint)
-            res = self._existing_results(full)
         return res
 
     # ------------------------------------------------------------------
@@ -247,15 +247,28 @@ class fit(MapFit):
         self.record = rec
 
     def _existing_results(self, full_options):
-        from .samplers.checkpoint import Checkpoint
+        """The finished run in ``out_folder``, with its options in ``options`` (a warning names
+        the given ones that differ); None without one. Raises for the finished run of another
+        sampler and for an unfinished run of other options."""
+        from .samplers.checkpoint import Checkpoint, ignored_options
         if JaxResults.exists(self.out_folder):
             res = JaxResults.load(self.out_folder)
-            if res.sampler == self.sampler and res.names == self.model.prior_set.free:
-                if self.verbose:
-                    print(f'Loaded the finished {self.sampler} fit from {self.out_folder} '
-                          '(overwrite=True to fit again)')
-                return res
-            # another sampler's run of the same fit: run again
+            if res.sampler != self.sampler or res.names != self.model.prior_set.free:
+                raise RuntimeError(f'{self.out_folder} holds a finished {res.sampler} run: load it with '
+                                   f'sampler={res.sampler!r}, use another out_folder for {self.sampler}, or '
+                                   'overwrite=True to delete it and fit again.')
+            ignored = ignored_options(res.settings, self.options)
+            self.options = {k: v for k, v in res.settings.items() if k in options_of(self.sampler)}
+            if ignored:
+                warnings.warn(f'Loaded the finished {self.sampler} fit from {self.out_folder}, which was run '
+                              'with other options: '
+                              + ', '.join(f'{k}={res.settings[k]!r} (not {v!r})' for k, v in ignored.items())
+                              + '. Nothing was sampled; overwrite=True fits again'
+                              + ('' if self.sampler in EVIDENCE_SAMPLERS else ', extend=True adds draws') + '.')
+            elif self.verbose:
+                print(f'Loaded the finished {self.sampler} fit from {self.out_folder} '
+                      '(overwrite=True to fit again)')
+            return res
         ck = Checkpoint(self.out_folder, self.sampler, full_options)
         if ck.exists():
             ck.check()                         # an unfinished run of other options: error
@@ -424,12 +437,13 @@ class fit(MapFit):
                                  else (ds.data.get(n) or ds.rvs[n])['N'])
                          for n, f in given.items()}
         self = cls.__new__(cls)
-        self.dataset, self.sampler, self.record = ds, rec['sampler'], rec
+        res = JaxResults.load(folder)          # the sampler of the draws, whatever the record says
+        self.dataset, self.sampler, self.record = ds, res.sampler, rec
         self.out_folder, self.verbose = folder, verbose
         self.model_options = dict(rec.get('model_options') or {})
         self.options = dict(rec.get('options') or {})
         self.model = ds.model(**self.model_options)
-        self._finish(JaxResults.load(folder), new=False)
+        self._finish(res, new=False)
         return self
 
     # ------------------------------------------------------------------

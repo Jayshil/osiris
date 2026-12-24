@@ -14,8 +14,7 @@ kernel, too many `theta` coefficients).
 `starting_point`, `matern_eps` and `george_hodlr` have no osiris equivalent; the message
 says what to do instead ({doc}`/juliet`).
 
-**`NotImplementedError`.** juliet models osiris does not have: catwoman transits
-(`p1_`, `p2_`, `phi_` priors), global GPs (`GP_..._lc`, `GP_..._rv`: give each
+**`NotImplementedError`.** Models osiris does not have: global GPs (`GP_..._lc`, `GP_..._rv`: give each
 instrument its own GP, with shared hyperparameters), TTVs with planet maps or with
 `light_travel_delay=True`.
 
@@ -44,6 +43,10 @@ regressors, priors or model options changed since the fit in that folder was mad
 another `out_folder`, or `overwrite=True` to delete the old fit's files
 ({doc}`08_checkpoints`).
 
+**`RuntimeError: ... holds a finished ... run`.** The folder has the finished run of another
+sampler. Give each sampler its own `out_folder`, or pass `overwrite=True` to delete the
+earlier run.
+
 **`TypeError: A function of yours ... converts JAX arrays to NumPy`.** A non-linear
 function or `extra_loglikelihood` uses `numpy` (or `float()`, `if` on a parameter, ...).
 Write it with `jax.numpy` (`import jax.numpy as jnp`; `jnp.exp`, `jnp.where`, ...).
@@ -67,7 +70,7 @@ run of an earlier osiris version: {ref}`more-draws` shows how to continue it.
 
 **Changed sampler options have no effect.** A folder with a finished fit of the same
 data, priors and model options is loaded, whatever the sampler options (`nsamples`,
-`nchains`, ...). For more draws, pass `extend=True` with the new total `nsamples`
+`nchains`, ...); a warning names the options that differ from those of the run. For more draws, pass `extend=True` with the new total `nsamples`
 ({ref}`more-draws`); for other changes, delete the folder or pass `overwrite=True` to
 sample again.
 

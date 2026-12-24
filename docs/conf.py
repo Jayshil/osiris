@@ -20,7 +20,7 @@ copyright = '2026, Jayshil A. Patel'
 try:
     release = _version('osiris-exo')
 except PackageNotFoundError:
-    release = '0.1.0.dev0'
+    release = '0.1.0'
 version = '.'.join(release.split('.')[:2])
 
 extensions = [

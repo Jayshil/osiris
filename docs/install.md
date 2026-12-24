@@ -1,31 +1,40 @@
 # Installation
 
-osiris needs Python 3.11 or later. It is in development (version 0.1.0.dev0) and not yet
-on PyPI; install it from a clone of the repository.
+osiris needs Python 3.12 or later.
 
 ## With conda and pip
 
 ```bash
 conda create -n osiris python=3.13
 conda activate osiris
+pip install "osiris-exo[plots]"
+```
 
+The package is called `osiris-exo` on PyPI (`osiris` there is another project, so do
+not install both in one environment); in Python it is always `import osiris`.
+
+### From a clone
+
+For the development version, or to work on the code:
+
+```bash
 git clone https://github.com/Jayshil/osiris.git
 cd osiris
 pip install -e ".[plots]"
 ```
 
-`-e` installs in editable mode, so a `git pull` updates the package. The package will
-be called `osiris-exo` on PyPI; in Python it is always `import osiris`.
+`-e` installs in editable mode, so a `git pull` updates the package.
 
 ### Optional extras
 
 | extra | what it adds |
 | --- | --- |
 | `plots` | `corner`, for {meth}`~osiris.plots.Plots.plot_corner` |
-| `test` | `pytest` and the reference packages of the tests (juliet, batman, radvel, celerite, george, dynesty) |
+| `test` | `pytest` and the reference packages of the tests (juliet, batman, catwoman, radvel, celerite, george, dynesty) |
 | `docs` | Sphinx and the extensions that build this documentation |
 
-Combine them as `pip install -e ".[plots,test]"`.
+Combine them as `pip install "osiris-exo[plots,docs]"`, or `pip install -e ".[plots,test]"`
+in a clone.
 
 Progress bars come with the base install (blackjax's `progress` extra, which brings
 `jax-tap` and `tqdm`). In Jupyter they are text; with `ipywidgets` installed they are

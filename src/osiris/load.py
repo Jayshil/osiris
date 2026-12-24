@@ -643,7 +643,9 @@ class load:
             work too.
         overwrite : bool
             ``False``: an identical earlier fit in ``out_folder`` (same data,
-            regressors, priors and model settings) is loaded instead of run again;
+            regressors, priors and model settings) is loaded instead of run again
+            (a warning names sampler options that differ from its own); a finished
+            run of another sampler raises an error;
             an unfinished one of the same sampler options continues from its
             checkpoint; a different fit raises an error. ``True``: delete the
             files of any earlier fit and fit again.

@@ -57,5 +57,7 @@ times the log density and its gradient, complete fits and `fit_many` on your har
 
 ## Licence
 
-osiris is distributed under the GPL-3.0-or-later. The kelp phase-curve code it ports is
-BSD-3 licensed (Brett M. Morris); its licence is in `licenses/KELP_LICENSE.rst`.
+osiris is distributed under the GPL-3.0-or-later. The notices of the code it adapts are in
+`licenses/`: kelp's phase curves (BSD-3, Brett M. Morris), juliet's quantiles, binning,
+phases and text formats (MIT, Nestor Espinoza and Diana Kossakowski), and pycheops's
+`lcbin` (GPL-3.0-or-later, Pierre Maxted).

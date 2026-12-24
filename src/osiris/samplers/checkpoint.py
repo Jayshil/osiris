@@ -35,7 +35,7 @@ import numpy as np
 import jax
 
 __all__ = ['CHECKPOINT_FILE', 'STATE_FILE', 'Checkpoint', 'versions', 'save_state', 'load_state',
-           'changed_options']
+           'changed_options', 'ignored_options']
 
 CHECKPOINT_FILE = 'checkpoint.pkl'
 STATE_FILE = 'sampler_state.pkl'
@@ -109,6 +109,13 @@ def changed_options(state, options):
     change when it is extended."""
     return sorted(k for k, v in options.items() if k not in _FREE | {'nsamples'}
                   and _canonical(v) != _canonical(state['options'][k]))
+
+
+def ignored_options(settings, given):
+    """The ``given`` options (a dict) that differ from the ``settings`` of a finished run, and
+    so have no effect when it is loaded. None stands for a default chosen by the sampler."""
+    return {k: v for k, v in given.items() if k not in _FREE_NSS and k in settings and v is not None
+            and _canonical(v) != _canonical(settings[k])}
 
 
 class Checkpoint:

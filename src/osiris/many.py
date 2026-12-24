@@ -24,8 +24,8 @@ def fit_many(datasets, sampler='blackjax-nuts', overwrite=False, batch=None, npr
 
     Each dataset is fitted as ``dataset.fit(sampler, overwrite, **options)``
     would fit it: the same folder rules (an identical finished fit is loaded, a
-    different one refused unless ``overwrite``), files and results. What
-    differs is how the posteriors are sampled.
+    different one, or one of another sampler, refused unless ``overwrite``),
+    files and results. What differs is how the posteriors are sampled.
 
     Parameters
     ----------

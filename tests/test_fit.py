@@ -1031,6 +1031,45 @@ def test_fit_extend_refused(tmp_path, monkeypatch):
         ds.fit(extend=True, nsamples=90)
 
 
+def test_finished_run_and_other_options(tmp_path, monkeypatch):
+    """A finished run is loaded only for its own sampler, and its record keeps describing its
+    draws: another sampler raises before anything is written, other options warn."""
+    from test_models import CK
+    lc = _batman_lc(n=150)
+    ds = _load(tmp_path, lc=lc)
+    first = ds.fit(**CK)
+    files = ('fit.json', 'posteriors.npz', 'sampler_state.pkl')
+    before = {f: (tmp_path / f).read_bytes() for f in files}
+    options = {k: v for k, v in first.results.settings.items()}
+    with monkeypatch.context() as mp:
+        _no_sampling(mp)
+        for other in ('numpyro-nuts', 'blackjax-nss', 'blackjax-smc'):
+            with pytest.raises(RuntimeError, match="finished blackjax-nuts run.*'blackjax-nuts'"):
+                ds.fit(sampler=other)
+        with pytest.raises(RuntimeError, match='finished blackjax-nuts run'):
+            osiris.fit_many([ds], sampler='numpyro-nuts')
+        assert {f: (tmp_path / f).read_bytes() for f in files} == before
+        # other options: the finished draws, a warning, and the run's own options in the record
+        with pytest.warns(UserWarning, match=r'nsamples=50 \(not 70\), seed=0 \(not 7\)'):
+            back = _load(tmp_path, lc=lc).fit(**dict(CK, nsamples=70, seed=7))
+        assert np.array_equal(back.results.samples, first.results.samples)
+        assert back.options['nsamples'] == 50 and back.options['seed'] == 0
+        assert json.load(open(tmp_path / 'fit.json'))['options'] == json.loads(json.dumps(options))
+        # the same options, or none: no such warning
+        for opts in (CK, {}, dict(progress=True, checkpoint_every=None)):
+            with warnings.catch_warnings(record=True) as w:
+                warnings.simplefilter('always')
+                ds.fit(**opts)
+            assert not [x for x in w if 'run with other options' in str(x.message)]
+    # a record that names another sampler (osiris before 0.1.0): the draws decide
+    rec = json.load(open(tmp_path / 'fit.json'))
+    json.dump(dict(rec, sampler='blackjax-nss'), open(tmp_path / 'fit.json', 'w'))
+    assert osiris.fit.load(str(tmp_path)).sampler == 'blackjax-nuts'
+    # overwrite=True: the other sampler replaces the run
+    new = ds.fit(sampler='numpyro-nuts', overwrite=True, **CK)
+    assert new.sampler == 'numpyro-nuts' == json.load(open(tmp_path / 'fit.json'))['sampler']
+
+
 def test_fit_extend_resumes_checkpoint(tmp_path, monkeypatch):
     """An interrupted extension keeps the finished draws and continues with the same draws."""
     from test_models import CK, _Crash, _crash_after

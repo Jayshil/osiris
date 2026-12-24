@@ -25,8 +25,11 @@ laws, supersampling, functions of your own, maps and model options (`ecclim`,
 `light_travel_delay`, `ta`, ...). Calling `fit` on a folder:
 
 - with the same fingerprint and a finished run of the same sampler: the results
-  are loaded, nothing is sampled (whatever the sampler options; `extend=True` for
+  are loaded, nothing is sampled (whatever the sampler options: a warning names those
+  that differ, and `fit.json` keeps the options of the run; `extend=True` for
   more draws, below; delete or `overwrite=True` to sample again);
+- with the same fingerprint and a finished run of another sampler: a `RuntimeError`;
+  use one folder per sampler, or `overwrite=True` to delete the earlier run;
 - with a different fingerprint: a `RuntimeError` (a folder holds one fit); use
   another folder, or `overwrite=True` to delete the earlier fit's files;
 - with an unfinished run of the same options: the run continues from its

@@ -1408,3 +1408,15 @@ again adds nothing).
 - Tests: `test_fit_extend` (equal to one longer run), `test_fit_extend_refused`,
   `test_fit_extend_resumes_checkpoint`, `test_extend_a_batched_fit`, and the slow
   `test_fit_extend_posterior` (the added draws against an independent run).
+
+### 3.21 Before the first release: folders of finished runs, licences (2026-12-24)
+
+- A folder with a finished run of another sampler now raises a `RuntimeError` (before: it was
+  fitted again and the earlier draws replaced). `_prepare` calls `_existing_results` before
+  `_write_inputs`: `fit.json` used to be rewritten first, so it recorded options (or, after an
+  interrupted run, a sampler) that were not those of the draws. A finished run loaded with
+  other sampler options warns which ones had no effect (`checkpoint.ignored_options`), and
+  its record keeps the options of the run. `fit.load` takes the sampler from the draws.
+  Test: `test_finished_run_and_other_options`.
+- Version 0.1.0; Python >= 3.12 (jax >= 0.12 has no release for 3.11).
+- `licenses/`: juliet (MIT) and pycheops (GPL-3.0-or-later, `lcbin`) next to kelp.
