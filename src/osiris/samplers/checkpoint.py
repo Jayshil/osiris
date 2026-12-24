@@ -19,6 +19,10 @@ it and gives the same draws as an uninterrupted run (on the same device).
 removed when the run finishes. It holds the sampler states as pickled
 pytrees, so it is tied to the jax, blackjax and numpyro versions.
 
+A finished NUTS run leaves ``sampler_state.pkl`` (:func:`save_state`): the last
+state of its chains, their step sizes and mass matrices and the whitening, from
+which ``fit(..., extend=True)`` draws more. The same library versions are needed.
+
 Ported from jstark ``fitting/jaxfit/checkpoint.py`` (commit 4b13bd2).
 """
 import json
@@ -30,9 +34,11 @@ import numpy as np
 
 import jax
 
-__all__ = ['CHECKPOINT_FILE', 'Checkpoint', 'versions']
+__all__ = ['CHECKPOINT_FILE', 'STATE_FILE', 'Checkpoint', 'versions', 'save_state', 'load_state',
+           'changed_options']
 
 CHECKPOINT_FILE = 'checkpoint.pkl'
+STATE_FILE = 'sampler_state.pkl'
 # options that may differ between the interrupted run and its continuation
 _FREE = {'progress', 'checkpoint_every'}
 _FREE_NSS = _FREE | {'max_steps'}
@@ -58,6 +64,51 @@ def _canonical(v):
             return x.item()
         return repr(x)
     return json.dumps(v, sort_keys=True, default=conv)
+
+
+def _write(path, rec):
+    """Pickle ``rec`` atomically: a crash while writing leaves the previous file intact."""
+    tmp = path + '.tmp'
+    with open(tmp, 'wb') as f:
+        pickle.dump(rec, f, protocol=pickle.HIGHEST_PROTOCOL)
+    os.replace(tmp, path)
+
+
+def save_state(folder, state):
+    """Write the final state of a finished NUTS run (``JaxResults.state``) to ``folder``; None
+    (samplers without chains) removes the state of an earlier run."""
+    path = os.path.join(folder, STATE_FILE)
+    if state is not None:
+        _write(path, dict(jax.device_get(state), versions=versions()))
+    elif os.path.isfile(path):
+        os.remove(path)
+
+
+def load_state(folder, sampler, ndraws):
+    """The final state of the finished ``sampler`` run of ``ndraws`` draws per chain in
+    ``folder``; raises a RuntimeError when the run cannot be extended."""
+    path = os.path.join(folder, STATE_FILE)
+    hint = ('Start a new run from its last draws instead (see "More draws from a finished run" in the '
+            'checkpoints guide), or overwrite=True to delete it and fit again.')
+    if not os.path.isfile(path):
+        raise RuntimeError(f'{folder} holds a finished run without its sampler state ({STATE_FILE}; made '
+                           f'by an earlier osiris?), so it cannot be extended. {hint}')
+    with open(path, 'rb') as f:
+        state = pickle.load(f)
+    if state['versions'] != versions():
+        raise RuntimeError(f'{path} was written with {state["versions"]}, now {versions()}: the run '
+                           f'cannot be extended. {hint}')
+    if state['sampler'] != sampler or state['ndraws'] != ndraws:
+        raise RuntimeError(f'{path} ({state["sampler"]}, {state["ndraws"]} draws per chain) does not belong '
+                           f'to the draws in the folder ({sampler}, {ndraws}). {hint}')
+    return state
+
+
+def changed_options(state, options):
+    """Names of the ``options`` that differ from those of the run of ``state`` and may not
+    change when it is extended."""
+    return sorted(k for k, v in options.items() if k not in _FREE | {'nsamples'}
+                  and _canonical(v) != _canonical(state['options'][k]))
 
 
 class Checkpoint:
@@ -88,24 +139,25 @@ class Checkpoint:
     def exists(self):
         return os.path.isfile(self.path)
 
-    def check(self):
-        """Raise if the file belongs to another sampler, other options or library versions."""
+    def check(self, discard='overwrite=True'):
+        """Raise if the file belongs to another sampler, other options or library versions
+        (``discard``: what the error suggests to get rid of it)."""
         rec = self._read()
         if rec['sampler'] != self.sampler:
             raise RuntimeError(f'{self.path} holds an unfinished {rec["sampler"]} run, not '
                                f'{self.sampler}: fit with sampler={rec["sampler"]!r} to continue '
-                               'it, or overwrite=True to discard it.')
+                               f'it, or {discard} to discard it.')
         mine = self._key()
         diff = sorted(k for k in set(mine) | set(rec['options'])
                       if mine.get(k) != rec['options'].get(k))
         if diff:
             raise RuntimeError(f'{self.path} holds an unfinished {self.sampler} run with other '
                                f'options ({", ".join(diff)}): give the same options to continue '
-                               'it, or overwrite=True to discard it.')
+                               f'it, or {discard} to discard it.')
         if rec['versions'] != versions():
             raise RuntimeError(f'{self.path} was written with {rec["versions"]}, now '
                                f'{versions()}: the sampler states cannot be restored; '
-                               'overwrite=True to start again.')
+                               f'{discard} to start again.')
         return rec
 
     def load(self):
@@ -128,10 +180,7 @@ class Checkpoint:
         leaves the previous checkpoint intact."""
         rec = dict(sampler=self.sampler, options=self._key(), versions=versions(),
                    time=time.time(), payload=jax.device_get(payload))
-        tmp = self.path + '.tmp'
-        with open(tmp, 'wb') as f:
-            pickle.dump(rec, f, protocol=pickle.HIGHEST_PROTOCOL)
-        os.replace(tmp, self.path)
+        _write(self.path, rec)
         self.last = time.time()
         self.writes += 1
 

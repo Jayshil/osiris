@@ -941,6 +941,140 @@ def test_fit_resumes_checkpoint(tmp_path, monkeypatch):
     assert not os.path.isfile(ck)
 
 
+def _no_sampling(monkeypatch):
+    import osiris.samplers as smp
+
+    def fail(*a, **k):
+        raise AssertionError('sampled again')
+    monkeypatch.setattr(smp, 'run_sampler', fail)
+
+
+@pytest.mark.parametrize('sampler', ['blackjax-nuts', 'numpyro-nuts'])
+def test_fit_extend(tmp_path, monkeypatch, capsys, sampler):
+    """extend=True continues the chains of a finished run up to nsamples draws in total."""
+    from test_models import CK
+    lc = _batman_lc(n=150)
+    ds = _load(tmp_path, lc=lc)
+    # without a finished run, an ordinary fit
+    first = ds.fit(sampler=sampler, extend=True, target_accept=0.8, **CK).results
+    assert first.ndraws == 50 and 'extended_from' not in first.start
+    assert os.path.isfile(tmp_path / 'sampler_state.pkl')
+    # only nsamples is needed: the other options are the run's
+    res = ds.fit(sampler=sampler, extend=True, nsamples=90)
+    r = res.results
+    assert r.samples.shape == (2, 90, len(r.names)) and r.loglike.shape == (2, 90)
+    assert np.array_equal(r.samples[:, :50], first.samples) and np.array_equal(r.loglike[:, :50], first.loglike)
+    assert all(r.stats[k].shape == (2, 90) for k in ('logdensity', 'diverging', 'num_steps', 'accept'))
+    assert np.allclose(r.stats['step_size'], first.stats['step_size'])    # no new warmup
+    assert r.timing['warmup'] == first.timing['warmup'] and r.timing['sampling'] > first.timing['sampling']
+    assert r.settings == dict(first.settings, nsamples=90) and r.start['extended_from'] == [50]
+    assert res.record['options']['target_accept'] == 0.8 and res.record['options']['nwarmup'] == 60
+    assert len(np.unique(r.samples[0, :, 0])) > 70          # new draws, not the old ones again
+    # the log-likelihoods belong to the new draws
+    assert float(res.model.log_likelihood(r.samples[1, 80])) == pytest.approx(r.loglike[1, 80], abs=1e-6)
+    assert res.values('p_p1').size == 180 and not os.path.isfile(tmp_path / 'checkpoint.pkl')
+    assert '90 draws' in (tmp_path / 'posteriors.txt').read_text().split('\n')[0]
+    # exactly the draws of one longer run, whatever the chunks and checkpoints
+    one = _load(tmp_path / 'one', lc=lc).fit(sampler=sampler, target_accept=0.8,
+                                             **dict(CK, nsamples=90, checkpoint_every=None)).results
+    assert np.array_equal(r.samples, one.samples) and np.array_equal(r.loglike, one.loglike)
+    for k in r.stats:
+        assert np.array_equal(r.stats[k], one.stats[k]), k
+    # again, and from the reloaded folder; then nothing is left to do
+    r = _load(tmp_path, lc=lc).fit(sampler=sampler, extend=True, nsamples=100).results
+    assert r.ndraws == 100 and r.start['extended_from'] == [50, 90]
+    with monkeypatch.context() as mp:
+        _no_sampling(mp)
+        capsys.readouterr()
+        for n in (100, 60):
+            back = ds.fit(sampler=sampler, extend=True, nsamples=n)
+            assert np.array_equal(back.results.samples, r.samples)
+            assert '100 draws per chain already' in capsys.readouterr().out
+        assert back.record['options']['nsamples'] == 100
+    assert np.array_equal(osiris.fit.load(str(tmp_path)).results.samples, r.samples)
+
+
+def test_fit_extend_refused(tmp_path, monkeypatch):
+    """What extend=True refuses, before the finished run is touched."""
+    from test_models import CK
+    ds = _load(tmp_path, lc=_batman_lc(n=150))
+    ds.fit(**CK)
+
+    def files():
+        return {f: (tmp_path / f).read_bytes() for f in ('fit.json', 'posteriors.npz', 'sampler_state.pkl')
+                if (tmp_path / f).exists()}
+
+    before = files()
+    _no_sampling(monkeypatch)
+    for opts, match in ((dict(nsamples=90, nwarmup=500), 'nwarmup was 60'), (dict(nsamples=90, seed=1), 'seed was 0'),
+                        (dict(nsamples=90, overwrite=True), 'give one'), ({}, 'needs nsamples'),
+                        (dict(nsamples=90, sampler='blackjax-nss'), 'has none')):
+        with pytest.raises(ValueError, match=match):
+            ds.fit(extend=True, **opts)
+    with pytest.raises(ValueError, match='out_folder'):
+        _load().fit(extend=True, nsamples=90)
+    with pytest.raises(ValueError, match='fit_many does not extend'):
+        osiris.fit_many([ds], extend=True, nsamples=90)
+    with pytest.raises(RuntimeError, match='finished blackjax-nuts run'):
+        ds.fit(sampler='numpyro-nuts', extend=True, nsamples=90)
+    with pytest.raises(RuntimeError, match='different fit'):
+        ds.fit(extend=True, nsamples=90, ecclim=0.5)
+    import osiris.samplers.checkpoint as ckpt
+    with monkeypatch.context() as mp:
+        mp.setattr(ckpt, 'versions', lambda: {'jax': 'other'})
+        with pytest.raises(RuntimeError, match='was written with'):
+            ds.fit(extend=True, nsamples=90)
+    assert files() == before
+    # a run of an earlier osiris has no state
+    os.remove(tmp_path / 'sampler_state.pkl')
+    with pytest.raises(RuntimeError, match='without its sampler state'):
+        ds.fit(extend=True, nsamples=90)
+
+
+def test_fit_extend_resumes_checkpoint(tmp_path, monkeypatch):
+    """An interrupted extension keeps the finished draws and continues with the same draws."""
+    from test_models import CK, _Crash, _crash_after
+    lc = _batman_lc(n=150)
+    ref, ds = _load(tmp_path / 'ref', lc=lc), _load(tmp_path / 'f', lc=lc)
+    first = ref.fit(**CK).results
+    ds.fit(**CK)
+    want = ref.fit(extend=True, nsamples=90).results.samples
+    with monkeypatch.context() as mp:
+        _crash_after(mp, 2)
+        with pytest.raises(_Crash):
+            ds.fit(extend=True, nsamples=90)
+    ck = tmp_path / 'f' / 'checkpoint.pkl'
+    assert os.path.isfile(ck)
+    assert np.array_equal(ds.fit(**CK).results.samples, first.samples)      # the finished run is still there
+    with pytest.raises(RuntimeError, match='nsamples.*the finished draws stay'):
+        ds.fit(extend=True, nsamples=80)
+    r = ds.fit(extend=True, nsamples=90).results
+    assert np.array_equal(r.samples, want) and r.start['checkpoint']['resumes'] == 1
+    assert not os.path.isfile(ck)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize('sampler', ['blackjax-nuts', 'numpyro-nuts'])
+def test_fit_extend_posterior(tmp_path, sampler):
+    """The added draws alone sample the same posterior as an independent run (two planets in
+    RVs, jitter fixed: nearly Gaussian, so the limits are tight), and the ESS grows with them."""
+    pri, data, _ = _rv_two_planets()
+    pri.update(sigma_w_H=('fixed', 0.), sigma_w_E=('fixed', 0.))
+    o = dict(sampler=sampler, nchains=4, nwarmup=300, progress=False)
+    ds = osiris.load(priors=pri, out_folder=str(tmp_path / 'f'), **data)
+    a = ds.fit(nsamples=300, **o).diagnostics()
+    ext = ds.fit(sampler=sampler, extend=True, nsamples=2300)
+    b = ext.diagnostics()
+    assert np.max(b['rhat']) < 1.01 and np.min(b['ess_bulk']) > 4. * np.min(a['ess_bulk'])
+    ref = osiris.load(priors=pri, out_folder=str(tmp_path / 'ref'), **data).fit(nsamples=2000, seed=5, **o)
+    d = ref.diagnostics()
+    new = ext.results.samples[:, 300:]
+    m, s = new.mean(axis=(0, 1)), new.std(axis=(0, 1))
+    err = np.hypot(s / np.sqrt(b['ess_bulk'] * 2000. / 2300.), d['sd'] / np.sqrt(d['ess_bulk']))
+    assert np.all(np.abs(m - d['mean']) < 4. * err), (m - d['mean']) / err
+    assert np.all(np.abs(s / d['sd'] - 1.) < 0.1), s / d['sd']
+
+
 def test_model_comparison(tmp_path):
     res = _load(tmp_path).fit(sampler='blackjax-nuts', **SHORT)
     out = res.model_comparison(nsamples=4000)

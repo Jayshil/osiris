@@ -60,6 +60,9 @@ def fit_many(datasets, sampler='blackjax-nuts', overwrite=False, batch=None, npr
         that stopped that fit (a warning says which).
     """
     from .fit import fit
+    if options.pop('extend', False):
+        raise ValueError('fit_many does not extend runs: extend the fits that need more draws one by '
+                         'one, with dataset.fit(..., nsamples=N, extend=True).')
     seeds = options.pop('_seeds', None)
     keys, dss = _items(datasets)
     folders = [d.out_folder for d in dss if d.out_folder is not None]

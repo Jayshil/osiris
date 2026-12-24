@@ -16,7 +16,9 @@ instead (whitened with the Hessian at the best of them).
 Checkpoints (:mod:`.checkpoint`): with a folder, a run saves its state there
 every ``checkpoint_every`` seconds (and on Ctrl-C) and the next run with the
 same options continues from it. NUTS draws are then taken in
-:data:`NUTS_CHUNKS` chunks (same draws as one piece).
+:data:`NUTS_CHUNKS` chunks (same draws as one piece). A finished NUTS run can be extended
+from the last state of its chains (``extend``), without a new warmup: the draws are those
+of one longer run.
 
 Modules: :mod:`.start` (L-BFGS maximum and Laplace whitening), :mod:`.nuts`,
 :mod:`.nss`, :mod:`.smc`, :mod:`.checkpoint`.
@@ -133,7 +135,7 @@ def check_run(sampler, options):
     return name, _check_options(options, name)
 
 
-def run_sampler(model, sampler, checkpoint=None, **options):
+def run_sampler(model, sampler, checkpoint=None, extend=None, **options):
     """Sample the posterior of a :class:`~osiris.models.JaxModel`.
 
     Parameters
@@ -170,6 +172,11 @@ def run_sampler(model, sampler, checkpoint=None, **options):
         its state every ``checkpoint_every`` seconds and on Ctrl-C. The file
         stays after the run (``osiris.fit`` removes it once the results
         are saved; ``Checkpoint.remove`` otherwise). None (default): none.
+    extend : dict or None
+        NUTS: the final state of a finished run of the same model and options
+        (``JaxResults.state``). Its chains are continued, without a new warmup, up to
+        ``nsamples`` draws each in total. Only the new draws are returned
+        (``JaxResults.extended`` joins them to the earlier ones).
 
     Returns
     -------
@@ -182,6 +189,20 @@ def run_sampler(model, sampler, checkpoint=None, **options):
     if checkpoint is not None and opts['checkpoint_every'] is not None:
         ck = Checkpoint(checkpoint, name, opts)
     saved = ck.load() if ck is not None else None
+    ndone = 0
+    if extend is not None:
+        from .checkpoint import changed_options
+        ndone = int(extend['ndraws'])
+        if name in EVIDENCE_SAMPLERS or extend['sampler'] != name:
+            raise ValueError(f'extend: a {extend["sampler"]} run cannot be extended with {name}.')
+        if changed_options(extend, opts):
+            raise ValueError(f'extend: options {changed_options(extend, opts)} differ from the run\'s.')
+        if opts['nsamples'] <= ndone:
+            raise ValueError(f'extend: nsamples ({opts["nsamples"]}) is the total per chain and must exceed '
+                             f'the {ndone} draws of the run.')
+    if saved is not None and saved.get('extends', 0) != ndone:
+        raise RuntimeError(f'{ck.path} does not continue a run of {ndone} draws per chain (but of '
+                           f'{saved.get("extends", 0)}): delete it to start again.')
     if saved is not None and opts['progress']:
         print(f'{name}: continuing the run saved in {ck.path}', flush=True)
     data = model.data
@@ -202,8 +223,9 @@ def run_sampler(model, sampler, checkpoint=None, **options):
     if name == 'blackjax-smc':
         return _blackjax_smc(model, opts, ck, saved)
     rng = np.random.default_rng(opts['seed'])
-    if saved is not None:
-        z0, cov, centre, start, tstart = (saved['start'][k] for k in ('z0', 'cov', 'centre', 'info', 'time'))
+    if saved is not None or extend is not None:
+        begin = (saved or extend)['start']
+        z0, cov, centre, start, tstart = (begin[k] for k in ('z0', 'cov', 'centre', 'info', 'time'))
     else:
         if opts['progress'] and isinstance(opts['init'], str) and opts['init'] == 'map':
             print(f'{name}: posterior maximum from {opts["nstart"]} starts', flush=True)
@@ -217,9 +239,9 @@ def run_sampler(model, sampler, checkpoint=None, **options):
     resumes = 0 if saved is None else saved['resumes'] + 1
 
     def save(**run):
-        ck.save(dict(start=first, run=run, resumes=resumes))
+        ck.save(dict(start=first, run=run, resumes=resumes, extends=ndone))
 
-    if ck is not None and saved is None:
+    if ck is not None and saved is None and extend is None:
         save()
     # Sample u = L^-1 (z - centre), whitened by the Laplace approximation (L L^T = cov): every
     # scale is ~1 and the correlations at the maximum are removed. The warmup's mass-matrix
@@ -235,11 +257,16 @@ def run_sampler(model, sampler, checkpoint=None, **options):
     u0 = np.linalg.solve(L, (z0 - c).T).T
     key = jax.random.PRNGKey(opts['seed'])
     run = _blackjax_nuts if name == 'blackjax-nuts' else _numpyro_nuts
-    out = run(target, u0, None, opts, key, ck=ck, resume=None if saved is None else saved['run'],
-              save=save)
+    resume = None if saved is None else saved['run']
+    if extend is not None and resume is None:
+        resume = dict(warm=extend['warm'], tw=0.)
+    out = run(target, u0, None, dict(opts, nsamples=opts['nsamples'] - ndone), key, ck=ck, resume=resume,
+              save=save, first=ndone)
     out['z'] = c + out['z'] @ L.T
-    out['time_start'] = tstart
+    out['time_start'] = tstart if extend is None else 0.
     start = dict(start)
     if ck is not None:
         start['checkpoint'] = dict(resumes=resumes, writes=ck.writes)
-    return JaxResults.from_chains(model, name, out, settings=opts, start=start)
+    res = JaxResults.from_chains(model, name, out, settings=opts, start=start)
+    res.state = dict(sampler=name, options=dict(opts), ndraws=opts['nsamples'], start=first, warm=out['final'])
+    return res

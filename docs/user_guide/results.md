@@ -21,7 +21,7 @@ What to look for, and what to do about it:
 | warning | meaning | what to try |
 | --- | --- | --- |
 | R-hat ≥ 1.01 | the chains disagree: not converged, or in different modes | more `nwarmup` and `nsamples`; check for several modes (e.g. eclipse-time aliases) |
-| ESS < 400 | too few independent draws for reliable tails | more `nsamples` or `nchains` |
+| ESS < 400 | too few independent draws for reliable tails | more `nsamples`: `extend=True` continues the run ({ref}`more-draws`); or more `nchains` in a new run |
 | divergences | the step size cannot follow the posterior somewhere (a funnel, a hard edge). The warning gives them per chain and names the parameters at whose posterior edges they sit (`results.results.divergence_edges()`): often one the data do not constrain, e.g. a jitter far below the errors on a log-uniform prior (flat in log down to the prior's floor, then falling steeply) | change that prior (for the jitter: uniform from 0, or fixed) or reparametrise; a higher `target_accept` than the one used (0.95, then 0.99) |
 | many draws at `max_tree_depth` | very long trajectories: badly scaled or multimodal posterior | check the priors; reparametrise |
 

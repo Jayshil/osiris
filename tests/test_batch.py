@@ -169,6 +169,25 @@ def test_fit_many_saves_reloads_and_skips(tmp_path):
     assert m.shape == again['a'].dataset.data['V1']['t'].shape
 
 
+def test_extend_a_batched_fit(tmp_path):
+    """fit_many saves the final states too: dataset.fit(..., extend=True) continues one of its fits."""
+    folders = [str(tmp_path / f) for f in 'ab']
+    dss = [_lc(1, folder=folders[0]), _lc(2, n=150, folder=folders[1])]      # b is padded to a's length
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        many = osiris.fit_many(dss, batch=2, **SHORT)
+        r = dss[1].fit(extend=True, nsamples=400).results
+    old = many[1].results
+    assert r.samples.shape[:2] == (2, 400) and np.array_equal(r.samples[:, :150], old.samples)
+    assert np.allclose(r.stats['step_size'], old.stats['step_size'])
+    # the new draws go on where the chains were: same place, same width, moves accepted as before
+    new = r.samples[:, 150:].reshape(-1, len(r.names))
+    x = old.samples.reshape(-1, len(r.names))
+    assert np.all(np.abs(np.median(new, axis=0) - np.median(x, axis=0)) < 1.5 * np.std(x, axis=0))
+    assert abs(np.mean(r.stats['accept'][:, 150:]) - np.mean(old.stats['accept'])) < 0.1
+    assert abs(np.median(r.loglike[:, 150:]) - np.median(old.loglike)) < 2.
+
+
 @pytest.mark.slow
 def test_fit_many_agrees_with_single_fits():
     """Batched and single fits sample the same posterior (percentiles within the MC error)."""

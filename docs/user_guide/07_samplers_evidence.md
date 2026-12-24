@@ -8,7 +8,7 @@ does an RV model need a linear trend?
 
 | sampler | what | options (defaults) |
 | --- | --- | --- |
-| `'blackjax-nuts'` | No-U-Turn sampler (blackjax) | `nchains` (4), `nwarmup` (1000), `nsamples` (1000 per chain), `seed` (0), `target_accept` (0.9), `max_tree_depth` (10), `dense_mass` (True), `chain_method` (`'vectorized'` or `'sequential'`), `init` (`'map'`, `'prior'` or `{name: value}`), `nstart` (8), `progress`, `checkpoint_every` (600 s) |
+| `'blackjax-nuts'` | No-U-Turn sampler (blackjax) | `nchains` (4), `nwarmup` (1000), `nsamples` (1000 per chain), `seed` (0), `target_accept` (0.9), `max_tree_depth` (10), `dense_mass` (True), `chain_method` (`'vectorized'` or `'sequential'`), `init` (`'map'`, `'prior'`, `{name: value}` or an array of values, one row per chain), `nstart` (8), `progress`, `checkpoint_every` (600 s) |
 | `'numpyro-nuts'` | the same with numpyro | the same |
 | `'blackjax-nss'` | nested slice sampling (blackjax): posterior and `ln Z` | `nlive` (500; juliet's `n_live_points` works), `num_delete`, `num_inner_steps`, `dlogz` (0.01), `max_steps`, `nsamples`, `seed`, `progress`, `checkpoint_every` |
 | `'blackjax-smc'` | adaptive tempered sequential Monte Carlo (blackjax): posterior and `ln Z` | `nparticles` (4000), `ngroups` (4), `target_ess` (0.9), `inner_kernel` (`'nuts'` or `'hmc'`), `num_mcmc_steps` (10), `max_tree_depth` (6), `num_integration_steps` (10, HMC), `target_accept` (0.65), `max_steps` (1000), `nsamples`, `seed`, `progress`, `checkpoint_every` |
@@ -48,7 +48,8 @@ approximation there; this makes it fast and robust on correlated transit
 parameters. It does not jump between separated modes: start it in each and
 compare their evidence, or narrow the priors with independent information.
 Check `results.report()`: R-hat near 1, enough effective samples, no (or few)
-divergences.
+divergences. If only the effective sample size is low, `extend=True` continues the
+finished run ({ref}`more-draws`).
 
 **Nested slice sampling** explores the whole prior and gives `ln Z`
 (`results.results.lnZ`, `lnZerr`; also in the summary's metadata). It takes

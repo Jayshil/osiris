@@ -75,7 +75,7 @@ likelihood terms of your own.
 **Samplers.** The No-U-Turn sampler (blackjax or numpyro) in coordinates whitened at the
 posterior maximum; nested slice sampling and adaptive tempered sequential Monte Carlo
 (blackjax) for the Bayesian evidence; importance-sampling evidence and BIC from any fit;
-checkpoints and resume; many fits of one model at once with {func}`osiris.fit_many`.
+checkpoints, resume and extension of finished runs; many fits of one model at once with {func}`osiris.fit_many`.
 
 **Results.** juliet's `posteriors` dict and `evaluate`, a summary with derived
 quantities, convergence reports, noise and residual tables, and plots of full models,

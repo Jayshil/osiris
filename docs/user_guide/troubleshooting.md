@@ -60,14 +60,23 @@ the planet number, or a function of yours that returns NaN.
 interrupted run with other sampler options, or written by other package versions. Run
 with the same options to resume, or `overwrite=True` to start again.
 
+**`RuntimeError: ... holds a finished run without its sampler state`.** `extend=True` on a
+run of an earlier osiris version: {ref}`more-draws` shows how to continue it.
+
 ## The fit runs, but...
 
 **Changed sampler options have no effect.** A folder with a finished fit of the same
 data, priors and model options is loaded, whatever the sampler options (`nsamples`,
-`nchains`, ...). Delete the folder or pass `overwrite=True` to sample again.
+`nchains`, ...). For more draws, pass `extend=True` with the new total `nsamples`
+({ref}`more-draws`); for other changes, delete the folder or pass `overwrite=True` to
+sample again.
 
-**R-hat above 1.01, or a low effective sample size.** Run longer (`nwarmup`,
-`nsamples`) or with more chains. Persistent disagreement between chains means several
+**A low effective sample size, with R-hat below 1.01.** The run only needs more draws:
+`dataset.fit(..., nsamples=4000, extend=True)` continues it up to 4000 draws per chain
+({ref}`more-draws`).
+
+**R-hat above 1.01.** Run again and longer (`nwarmup`, `nsamples`) or with more chains.
+Persistent disagreement between chains means several
 modes: NUTS does not jump between them. Typical cases are eclipse times uncertain by more
 than an eclipse duration, and period aliases. Narrow the priors with independent
 information, or use nested sampling or SMC, which explore the whole prior.

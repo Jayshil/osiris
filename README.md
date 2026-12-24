@@ -38,7 +38,7 @@ functions and likelihood terms of your own.
 **Samplers:** NUTS (blackjax, numpyro) in coordinates whitened at the
 posterior maximum; nested slice sampling and adaptive tempered SMC (blackjax)
 for the evidence;
-importance-sampling evidence and BIC from any fit; checkpoints and resume;
+importance-sampling evidence and BIC from any fit; checkpoints, resume and extension of finished runs;
 CPUs and GPUs; many fits of one model at once with `osiris.fit_many` (one
 compilation, vmapped on a GPU; e.g. the bins of a spectrum) and a speed
 benchmark (`python -m osiris.benchmark`).

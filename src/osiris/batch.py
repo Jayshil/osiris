@@ -290,8 +290,7 @@ def _run_group(models, name, opts, batch=None, seeds=None, done=None):
             return s, (s.position, s.logdensity, i.is_divergent, i.num_integration_steps,
                        i.acceptance_rate)
 
-        _, o = jax.lax.scan(one, state, jax.random.split(key, opts['nsamples']))
-        return o
+        return jax.lax.scan(one, state, jax.random.split(key, opts['nsamples']))
 
     over_chains_w = jax.vmap(warm, in_axes=(0, 0, None))
     over_chains_s = jax.vmap(sample, in_axes=(0, 0, 0, 0, None))
@@ -348,7 +347,7 @@ def _run_group(models, name, opts, batch=None, seeds=None, done=None):
                 state, step, inv = jax.block_until_ready(warm_all(KW[sel], u0, wargs))
             tw = time.time() - t
             with _stage(f'sampling, {what}', opts, opts['nsamples']):
-                o = jax.block_until_ready(sample_all(KS[sel], state, step, inv, wargs))
+                last, o = jax.block_until_ready(sample_all(KS[sel], state, step, inv, wargs))
         except Exception as exc:                   # the fits of this call
             for b in ok:
                 finish(b, exc)
@@ -370,7 +369,13 @@ def _run_group(models, name, opts, batch=None, seeds=None, done=None):
             st['batch'] = dict(fits=nb, vmapped=bv)
             stats = dict(logdensity=logdens[k], diverging=div[k], num_steps=nsteps[k], accept=acc[k],
                          step_size=np.asarray(step[k]))
-            finish(b, JaxResults(name, ps0.free, np.asarray(x).reshape(z.shape),
-                                 np.asarray(ll).reshape(z.shape[:2]), stats,
-                                 settings=dict(opts, batched=True), start=st, timing=dict(tsec)))
+            r = JaxResults(name, ps0.free, np.asarray(x).reshape(z.shape),
+                           np.asarray(ll).reshape(z.shape[:2]), stats,
+                           settings=dict(opts, batched=True), start=st, timing=dict(tsec))
+            # the final state, as run_sampler's: dataset.fit(..., extend=True) continues the fit
+            r.state = dict(sampler=name, options=dict(opts), ndraws=opts['nsamples'],
+                           start=dict(z0=cs[k] + np.asarray(u0[k]) @ Ls[k].T, cov=Ls[k] @ Ls[k].T,
+                                      centre=cs[k], info=starts[k], time=tsec['start']),
+                           warm=_take((last, step, inv), k))
+            finish(b, r)
     return results

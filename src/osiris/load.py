@@ -631,7 +631,7 @@ class load:
     # ------------------------------------------------------------------
     # Fitting
     # ------------------------------------------------------------------
-    def fit(self, sampler='blackjax-nuts', overwrite=False, **options):
+    def fit(self, sampler='blackjax-nuts', overwrite=False, extend=False, **options):
         """Sample the posterior, or load the finished fit from ``out_folder``.
 
         Parameters
@@ -647,6 +647,13 @@ class load:
             an unfinished one of the same sampler options continues from its
             checkpoint; a different fit raises an error. ``True``: delete the
             files of any earlier fit and fit again.
+        extend : bool
+            NUTS only. ``True``: continue the finished run in ``out_folder`` until
+            every chain has ``nsamples`` draws in total (its earlier draws
+            included), without a new warmup. Sampler options that are not given
+            are those of the run; the others may not change, except ``progress``
+            and ``checkpoint_every``. A run that already has ``nsamples`` draws is
+            loaded, and without a finished run this is an ordinary fit.
         **options
             Model options (juliet's): ``light_travel_delay``, ``stellar_radius``
             (R*/Rsun), ``ecclim`` (1), ``pl`` (0), ``pu`` (1) and ``ta`` (reference
@@ -674,7 +681,7 @@ class load:
         osiris.fit
         """
         from .fit import fit as _fit
-        return _fit(self, sampler=sampler, overwrite=overwrite, **options)
+        return _fit(self, sampler=sampler, overwrite=overwrite, extend=extend, **options)
 
     # ------------------------------------------------------------------
     # Forward models

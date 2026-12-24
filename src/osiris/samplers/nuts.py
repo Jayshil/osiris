@@ -136,7 +136,9 @@ def _sample_chunks(run_chunk, state, ndraw, opts, ck, save, resume, label, per=1
     return progress[0], out, ts + time.time() - t
 
 
-def _blackjax_nuts(logdens, z0, imm, opts, key, ck=None, resume=None, save=None):
+def _blackjax_nuts(logdens, z0, imm, opts, key, ck=None, resume=None, save=None, first=0):
+    """``first``: number of the first draw (the draws an extended run has already), so that
+    its new draws get the random keys they would have in one longer run."""
     import blackjax
     depth, dense = opts['max_tree_depth'], bool(opts['dense_mass'])
     nwarm, ndraw = opts['nwarmup'], opts['nsamples']
@@ -164,7 +166,9 @@ def _blackjax_nuts(logdens, z0, imm, opts, key, ck=None, resume=None, save=None)
 
     kw, ks = jax.random.split(key)
     kws, kss = jax.random.split(kw, nch), jax.random.split(ks, nch)
-    keys = jax.vmap(lambda k: jax.random.split(k, ndraw))(kss)        # (nchains, ndraws, key)
+    # (nchains, ndraws, key): those of split(k, n), written so that key i does not depend on n
+    keys = jax.vmap(lambda k: jax.vmap(lambda i: jax.random.fold_in(k, i))(
+        jnp.arange(first, first + ndraw)))(kss)
     vec = opts['chain_method'] == 'vectorized'
     resume = resume or {}
     if 'warm' in resume:
@@ -205,14 +209,15 @@ def _blackjax_nuts(logdens, z0, imm, opts, key, ck=None, resume=None, save=None)
     def save_sampling(**kw):
         save(warm=(state, step, inv), tw=tw, sampling=kw)
 
-    _, out, ts = _sample_chunks(run_chunk, state, ndraw, opts, ck, save_sampling,
-                                resume.get('sampling'), 'blackjax-nuts', 1 if vec else nch)
+    last, out, ts = _sample_chunks(run_chunk, state, ndraw, opts, ck, save_sampling,
+                                   resume.get('sampling'), 'blackjax-nuts', 1 if vec else nch)
     z, logd, div, nsteps, acc = out
     return dict(z=z, logdensity=logd, diverging=div, num_steps=nsteps, accept=acc,
-                step_size=np.asarray(step), time_warmup=tw, time_sampling=ts)
+                step_size=np.asarray(step), time_warmup=tw, time_sampling=ts, final=(last, step, inv))
 
 
-def _numpyro_nuts(logdens, z0, imm, opts, key, ck=None, resume=None, save=None):
+def _numpyro_nuts(logdens, z0, imm, opts, key, ck=None, resume=None, save=None, first=0):
+    # first (see _blackjax_nuts) is not needed: the chain states carry their random keys
     from numpyro.infer import MCMC, NUTS
     kernel = NUTS(potential_fn=lambda z: -logdens(z), target_accept_prob=float(opts['target_accept']),
                   max_tree_depth=opts['max_tree_depth'], dense_mass=bool(opts['dense_mass']),
@@ -232,7 +237,7 @@ def _numpyro_nuts(logdens, z0, imm, opts, key, ck=None, resume=None, save=None):
     quiet = warnings.catch_warnings()
     with quiet:
         warnings.filterwarnings('ignore', message='.*There are not enough devices.*')
-        if ck is None:                         # one call: warmup and draws
+        if ck is None and not resume:          # one call: warmup and draws
             mcmc = make(ndraw, bool(opts['progress']))
             t = time.time()
             mcmc.run(key, init_params=init, extra_fields=fields)
@@ -241,7 +246,7 @@ def _numpyro_nuts(logdens, z0, imm, opts, key, ck=None, resume=None, save=None):
             tt = time.time() - t
             step = np.atleast_1d(np.asarray(mcmc.last_state.adapt_state.step_size))
             return dict(z=z, logdensity=logd, diverging=div, num_steps=nst, accept=acc,
-                        step_size=step, time_warmup=np.nan, time_sampling=tt)
+                        step_size=step, time_warmup=np.nan, time_sampling=tt, final=mcmc.last_state)
         resume = resume or {}
         mcmc = make(1, bool(opts['progress']))
         if 'warm' in resume:
@@ -269,4 +274,4 @@ def _numpyro_nuts(logdens, z0, imm, opts, key, ck=None, resume=None, save=None):
     z, div, nst, acc, logd = out
     step = np.atleast_1d(np.asarray(last.adapt_state.step_size))
     return dict(z=z, logdensity=logd, diverging=div, num_steps=nst, accept=acc, step_size=step,
-                time_warmup=tw, time_sampling=ts)
+                time_warmup=tw, time_sampling=ts, final=last)

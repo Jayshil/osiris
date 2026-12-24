@@ -17,7 +17,8 @@ record and fingerprint of the fit), ``inputs.npz`` and ``priors.json`` (the
 exact inputs, read by :meth:`fit.load`), ``posteriors.npz`` (the draws),
 ``posteriors.txt`` (juliet's ``posteriors.dat`` table),
 ``sampler_diagnostics.ecsv``, ``summary.ecsv``, ``derived_samples.npz`` (the draws
-of the derived rows of the summary), and while a run is unfinished
+of the derived rows of the summary), ``sampler_state.pkl`` (the final state of
+NUTS chains, continued by ``extend=True``), and while a run is unfinished
 ``checkpoint.pkl``.
 
 Ported from jstark ``jstark/fitting/fit.py`` (``BroadbandFit``, commit 4b13bd2).
@@ -32,7 +33,8 @@ import numpy as np
 from .load import INPUT_FILES, load as _load
 from .mapfit import MapFit
 from .priors import lognormal_mean_sd
-from .samplers import SAMPLERS, check_run, sampler_name
+from .results import JaxResults
+from .samplers import EVIDENCE_SAMPLERS, SAMPLERS, check_run, options_of, sampler_name
 from .utils import b_to_inc, p2p_sigma, phase_curve_quantities, red_noise_beta, rho_to_ar
 
 __all__ = ['fit', 'OSIRIS_FILES', 'osiris_files']
@@ -41,7 +43,8 @@ __all__ = ['fit', 'OSIRIS_FILES', 'osiris_files']
 OSIRIS_FILES = tuple(INPUT_FILES.values()) + (
     'fit.json', 'inputs.npz', 'priors.json', 'posteriors.npz', 'posteriors.txt',
     'sampler_diagnostics.ecsv', 'summary.ecsv', 'noise.ecsv', 'rv_noise.ecsv', 'checkpoint.pkl',
-    'checkpoint.pkl.tmp', 'model_comparison.json', 'residuals.npz', 'derived_samples.npz')
+    'checkpoint.pkl.tmp', 'model_comparison.json', 'residuals.npz', 'derived_samples.npz',
+    'sampler_state.pkl', 'sampler_state.pkl.tmp', 'posteriors.npz.tmp')
 #: draws of the derived quantities of :meth:`fit.summary`
 DERIVED_FILE = 'derived_samples.npz'
 RECORD = 'fit.json'
@@ -103,15 +106,19 @@ class fit(MapFit):
     sampler, out_folder, record
     """
 
-    def __init__(self, dataset, sampler='blackjax-nuts', overwrite=False, **options):
-        res = self._prepare(dataset, sampler, overwrite, options)
+    def __init__(self, dataset, sampler='blackjax-nuts', overwrite=False, extend=False, **options):
+        res = self._prepare(dataset, sampler, overwrite, options, extend=extend)
         new = res is None
         if new:
             from .samplers import run_sampler
-            res = run_sampler(self.model, self.sampler, checkpoint=self.out_folder, **self.options)
+            earlier, state = self._extends or (None, None)
+            res = run_sampler(self.model, self.sampler, checkpoint=self.out_folder, extend=state,
+                              **self.options)
+            if earlier is not None:
+                res = earlier.extended(res)
         self._finish(res, new)
 
-    def _prepare(self, dataset, sampler, overwrite, options):
+    def _prepare(self, dataset, sampler, overwrite, options, extend=False):
         """Everything before sampling: options, model, folder and inputs. Returns the
         results of an identical finished fit in ``out_folder``, or None."""
         if getattr(dataset, 'forward', False):
@@ -138,6 +145,18 @@ class fit(MapFit):
         model_opts = {k: v for k, v in model_opts.items() if v is not None}
         # errors (unknown options, missing priors) before the folder is touched
         _, full = check_run(name, options)
+        if extend:
+            if name in EVIDENCE_SAMPLERS:
+                raise ValueError(f'extend=True continues NUTS chains; {name} has none (raise nlive or '
+                                 'nparticles instead).')
+            if overwrite:
+                raise ValueError('extend=True keeps the earlier draws, overwrite=True deletes them: give one.')
+            if dataset.out_folder is None:
+                raise ValueError('extend=True continues the run saved in out_folder: give load() one.')
+            if 'nsamples' not in options:
+                raise ValueError('extend=True needs nsamples, the total number of draws per chain (the '
+                                 'earlier ones included).')
+        self._extends = None                   # (results, state) of the finished run to continue
         self.dataset, self.sampler, self.record = dataset, name, None
         self.out_folder, self.verbose = dataset.out_folder, dataset.verbose
         self.model_options = model_opts
@@ -148,6 +167,10 @@ class fit(MapFit):
         res = None
         if self.out_folder is not None:
             self._check_folder(overwrite, fingerprint)
+            if extend and JaxResults.exists(self.out_folder):
+                res = self._extension(full['nsamples'])
+                self._write_inputs(fingerprint)
+                return res
             self._write_inputs(fingerprint)
             res = self._existing_results(full)
         return res
@@ -224,7 +247,6 @@ class fit(MapFit):
         self.record = rec
 
     def _existing_results(self, full_options):
-        from .results import JaxResults
         from .samplers.checkpoint import Checkpoint
         if JaxResults.exists(self.out_folder):
             res = JaxResults.load(self.out_folder)
@@ -241,14 +263,49 @@ class fit(MapFit):
                 print(f'Continuing the unfinished {self.sampler} run saved in {ck.path}')
         return None
 
+    def _extension(self, nsamples):
+        """``extend=True`` on a finished run: its results if every chain has ``nsamples``
+        draws already, else None, with the run in ``_extends`` and its options in ``options``.
+        Raises, before anything is written, when the run cannot be continued."""
+        from .samplers.checkpoint import Checkpoint, changed_options, load_state
+        folder, given = self.out_folder, self.options
+        talk = self.verbose or given.get('progress', True)
+        res = JaxResults.load(folder)
+        if res.sampler != self.sampler or res.names != self.model.prior_set.free:
+            raise RuntimeError(f'{folder} holds a finished {res.sampler} run: extend it with '
+                               f'sampler={res.sampler!r}, or use another out_folder.')
+        if res.ndraws >= nsamples:
+            self.options = {k: v for k, v in res.settings.items() if k in options_of(self.sampler)}
+            if talk:
+                print(f'Loaded the finished {self.sampler} fit from {folder}: it has {res.ndraws} draws per '
+                      f'chain already (nsamples={nsamples} is the total, earlier draws included)')
+            return res
+        state = load_state(folder, self.sampler, res.ndraws)
+        full = dict(state['options'], **given)
+        changed = changed_options(state, check_run(self.sampler, full)[1])
+        if changed:
+            raise ValueError(f'extend=True continues the run in {folder} with its own options: '
+                             + ', '.join(f'{k} was {state["options"][k]!r}' for k in changed)
+                             + '. Leave them out, or fit again in another out_folder.')
+        self.options = full
+        ck = Checkpoint(folder, self.sampler, check_run(self.sampler, full)[1])
+        if ck.exists():
+            ck.check(discard=f'delete {ck.path} (the finished draws stay)')
+        if talk:
+            print(f'Extending the {self.sampler} run in {folder} from {res.ndraws} to {nsamples} draws per '
+                  'chain' + (', from its checkpoint' if ck.exists() else ''))
+        self._extends = (res, state)
+        return None
+
     def _finish(self, res, new):
         self._apply_positivity(res)           # positive='reject' maps: drop negative maps (once)
         self.results = res
         self._evaluator = None
         self._map_cache = None
         if new and self.out_folder is not None:
-            from .samplers.checkpoint import Checkpoint
+            from .samplers.checkpoint import Checkpoint, save_state
             tab = res.save(self.out_folder)
+            save_state(self.out_folder, res.state)
             Checkpoint(self.out_folder, self.sampler, {}).remove()      # the run is saved
         else:
             tab = None
@@ -292,7 +349,6 @@ class fit(MapFit):
         stored, to warn when a function differs.
         """
         from .models.systematics import _describe_function
-        from .results import JaxResults
         folder = os.path.abspath(str(out_folder))
         rp = os.path.join(folder, RECORD)
         if not os.path.isfile(rp):

@@ -1380,3 +1380,31 @@ the phase-curve `test_fit_summary_and_reload` (a subset of the draws).
   integrals, kelp's `albedo_redist` algorithm); `test_fit_summary_and_reload` (the
   derived draws, the temperature map draws, the hot-spot sign against `pcoffset`, the
   map plots).
+
+### 3.20 Extending a finished NUTS run (2026-12-24)
+
+`dataset.fit(..., nsamples=N, extend=True)` continues a finished `blackjax-nuts` or
+`numpyro-nuts` run until each chain has `N` draws in total (a total, so that running a script
+again adds nothing).
+
+- A finished run leaves `sampler_state.pkl` (`checkpoint.save_state`, from
+  `JaxResults.state`): the last state of the chains, step sizes, mass matrices, the Laplace
+  whitening, the options, the number of draws and the library versions. `fit_many`'s
+  batched fits write it too; `fit_many` itself refuses `extend`.
+- `run_sampler(..., extend=state)` skips the search for the maximum and the warmup and
+  returns the new draws only; `JaxResults.extended` joins them to the earlier ones
+  (`start['extended_from']` lists the earlier lengths, the sampling times add up).
+- The draws are those of one longer run, bit for bit on the same device. numpyro's state
+  carries its random key; for blackjax the key of draw `i` is now written as
+  `fold_in(chain key, i)`, which equals the `split(chain key, n)[i]` used before
+  (`jax_threefry_partitionable`, the default in the jax >= 0.12 that osiris needs), so
+  the draws of a given seed did not change. A batched fit has other chain keys, so its
+  extension is a valid continuation but not the draws of a longer batched run.
+- `fit._extension` checks everything before it writes: options that are given must be those
+  of the run (except `nsamples`, `progress`, `checkpoint_every`), the state must belong to
+  the draws in the folder. The checkpoint of an extension records the draws it continues
+  (`extends`); the finished draws stay until the longer run is saved, and
+  `posteriors.npz` is now written atomically.
+- Tests: `test_fit_extend` (equal to one longer run), `test_fit_extend_refused`,
+  `test_fit_extend_resumes_checkpoint`, `test_extend_a_batched_fit`, and the slow
+  `test_fit_extend_posterior` (the added draws against an independent run).

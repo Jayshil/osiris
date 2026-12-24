@@ -50,6 +50,9 @@ class JaxResults:
         all). Set by fits that drop draws after sampling (planet maps with
         ``positive='reject'``). ``posteriors`` and :meth:`flat` return only these;
         ``samples`` and the convergence diagnostics keep the full chains.
+    state : dict or None
+        After a NUTS run: the final state of its chains, from which ``fit(...,
+        extend=True)`` continues (saved as ``sampler_state.pkl``; None for loaded results).
     """
 
     def __init__(self, sampler, names, samples, loglike, stats, settings=None, start=None,
@@ -60,6 +63,7 @@ class JaxResults:
         self.stats = {k: np.asarray(v) for k, v in stats.items()}
         self.settings, self.start, self.timing = dict(settings or {}), dict(start or {}), dict(timing or {})
         self.lnZ, self.lnZerr = lnZ, lnZerr
+        self.state = None
         self.keep = None if keep is None else np.asarray(keep, bool).reshape(self.samples.shape[:2])
 
     @classmethod
@@ -84,6 +88,27 @@ class JaxResults:
         return cls(sampler, model.prior_set.free, np.asarray(x).reshape(nch, ndraw, ndim),
                    np.asarray(ll).reshape(nch, ndraw), stats, settings=settings, start=st,
                    timing=timing)
+
+    def extended(self, more):
+        """These chains followed by the draws of ``more``, their continuation
+        (``run_sampler(..., extend=state)``)."""
+        if more.names != self.names or more.nchains != self.nchains:
+            raise ValueError('extended: the draws are not of the same chains and parameters.')
+
+        def join(a, b):
+            return np.concatenate([a, b], axis=1)
+
+        stats = {k: v if k == 'step_size' else join(self.stats[k], v) for k, v in more.stats.items()}
+        timing = dict(self.timing)
+        timing['sampling'] = timing.get('sampling', 0.) + more.timing['sampling']
+        start = dict(self.start, extended_from=list(self.start.get('extended_from', [])) + [self.ndraws])
+        if 'checkpoint' in more.start:
+            start['checkpoint'] = more.start['checkpoint']
+        out = JaxResults(self.sampler, self.names, join(self.samples, more.samples),
+                         join(self.loglike, more.loglike), stats,
+                         settings=dict(self.settings, **more.settings), start=start, timing=timing)
+        out.state = more.state
+        return out
 
     # ------------------------------------------------------------------
     @property
@@ -226,7 +251,8 @@ class JaxResults:
         low = [str(n) for n, a, b in zip(tab['name'], tab['ess_bulk'], tab['ess_tail'])
                if not min(a, b) >= ESS_MIN]
         if low:
-            lines.append(f'WARNING: ESS < {ESS_MIN} for {low}: increase nsamples.')
+            lines.append(f'WARNING: ESS < {ESS_MIN} for {low}: increase nsamples (fit(..., nsamples=N, '
+                         'extend=True) continues this run up to N draws per chain).')
         if m['divergences']:
             lines.append(self._divergence_warning(m['divergences']))
         if m['max_tree_depth_hits']:
@@ -310,10 +336,13 @@ class JaxResults:
         meta = dict(sampler=self.sampler, settings=self.settings, start=self.start,
                     timing=self.timing, lnZ=self.lnZ, lnZerr=self.lnZerr)
         extra = {} if self.keep is None else dict(keep=self.keep)
-        np.savez(os.path.join(folder, POSTERIOR_FILE), samples=self.samples, loglike=self.loglike,
-                 names=np.asarray(self.names, dtype=str), **extra,
-                 meta=np.asarray(json.dumps(meta, default=_jsonable)),
-                 **{f'stats__{k}': v for k, v in self.stats.items()})
+        path = os.path.join(folder, POSTERIOR_FILE)
+        with open(path + '.tmp', 'wb') as f:       # atomic: an extended run replaces its draws
+            np.savez(f, samples=self.samples, loglike=self.loglike,
+                     names=np.asarray(self.names, dtype=str), **extra,
+                     meta=np.asarray(json.dumps(meta, default=_jsonable)),
+                     **{f'stats__{k}': v for k, v in self.stats.items()})
+        os.replace(path + '.tmp', path)
         tab = self.diagnostics()
         tab.write(os.path.join(folder, DIAGNOSTICS_FILE), overwrite=True)
         return tab
