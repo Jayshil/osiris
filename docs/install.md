@@ -1,8 +1,15 @@
 # Installation
 
-osiris needs Python 3.12 or later.
+osiris is on PyPI as [`osiris-exo`](https://pypi.org/project/osiris-exo/) and needs Python
+3.12 or later:
+
+```bash
+pip install osiris-exo
+```
 
 ## With conda and pip
+
+A separate environment is the safest choice; `[plots]` adds `corner`, for corner plots:
 
 ```bash
 conda create -n osiris python=3.13
@@ -10,8 +17,14 @@ conda activate osiris
 pip install "osiris-exo[plots]"
 ```
 
-The package is called `osiris-exo` on PyPI (`osiris` there is another project, so do
-not install both in one environment); in Python it is always `import osiris`.
+In Python it is always `import osiris`. (`osiris` on PyPI is another project with the same
+import name: do not install both in one environment.)
+
+To update to the latest release:
+
+```bash
+pip install --upgrade osiris-exo
+```
 
 ### From a clone
 

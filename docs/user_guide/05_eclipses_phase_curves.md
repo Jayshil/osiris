@@ -85,6 +85,12 @@ keeps both strips (`osiris.models.phasecurves.hu_cloud_intervals`), so the model
 changes continuously with `tcond`; `hu_xi1_...`, `hu_xi2_...` are the edges of the
 clear band around the hottest point.
 
+As in Hu et al. (Sect. 3.3), `tcond` is compared with `T0 P(xi)`, the temperature without
+the greenhouse factor `fgreen` (which only scales the thermal emission). They caution
+that the clouds may lie deeper and hotter: compare the range from `tcond` to
+`fgreen` x `tcond`, not `tcond` alone, with the condensation curves of cloud species
+(1480-1730 K for their Kepler-7 b). The same holds for the reported `hu_tcond_...`.
+
 `epsilon` sets the direction of the winds, and the model is singular at
 `epsilon = 0`, where the coolest dayside point moves from one terminator to the
 other: a prior that includes 0 gives divergences when trajectories cross it, even

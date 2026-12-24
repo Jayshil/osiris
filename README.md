@@ -77,8 +77,9 @@ conda activate osiris
 pip install "osiris-exo[plots]"
 ```
 
-osiris needs Python 3.12 or later. The package is `osiris-exo` on PyPI (`osiris` there is
-another project); import it as `import osiris`. For GPUs also `pip install "jax[cuda12]"`.
+osiris needs Python 3.12 or later. The package is
+[`osiris-exo`](https://pypi.org/project/osiris-exo/) on PyPI (`osiris` there is another
+project); import it as `import osiris`. For GPUs also `pip install "jax[cuda12]"`.
 To work on the code, install a clone with `pip install -e ".[plots,test]"` (`test` adds
 the reference packages).
 

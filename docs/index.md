@@ -32,7 +32,7 @@ results.plots().phase_folded_lc()
 :link: install
 :link-type: doc
 
-Install osiris with pip, and JAX's GPU build if you have a GPU.
+`pip install osiris-exo`, and JAX's GPU build if you have a GPU.
 :::
 
 :::{grid-item-card} {octicon}`rocket` Quickstart

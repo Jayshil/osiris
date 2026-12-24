@@ -939,9 +939,10 @@ Code:
     `hu_boundaries` is now the clear band around the hottest point.
   - Hu et al. equations used: Eq. 3 (reflection), 4-7 (thermal), 10-11 and
     A.9-A.10 (`r0 = A_B / (1 + 2/3 kappa q')`, `r1 = kappa r0`, so the Bond
-    albedo stays the parameter). **My reading, to confirm with the user:** the
-    cloud boundaries use `T0 P(xi)` without the greenhouse factor `f`. Draws
-    with `r0 + r1 > 1` are rejected.
+    albedo stays the parameter). The cloud boundaries use `T0 P(xi)` without the
+    greenhouse factor `f`: confirmed against the paper (2026-12-24), Sect. 3.3 defines
+    them by `T0 P(eps, xi) = Tc`; its discussion gives `Tc` to `f Tc` as the realistic
+    range of the true condensation temperature. Draws with `r0 + r1 > 1` are rejected.
 - `priors.py`: `PHASE_CURVE_MODELS` (key prior and parameters of each model),
   `THERMAL_MODELS`; the names reserved; `model_report` and
   `check_phase_curves` know the models.
