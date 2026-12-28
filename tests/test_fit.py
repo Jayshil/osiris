@@ -793,6 +793,32 @@ def _check_recovery_nss(tmp_path, pri, data, truth):
     return res
 
 
+def test_nss_likelihoods_in_groups():
+    """blackjax-nss computes the likelihoods of its starting points in groups: the values of a
+    plain vmap (also under a second one, and for incomplete groups), in memory that does not
+    grow with the number of points."""
+    import jax
+    import jax.numpy as jnp
+    from osiris.samplers.nss import _in_groups
+    x = jnp.linspace(0., 1., 5000)
+
+    def f(z):
+        return -0.5 * jnp.sum(jnp.cumsum(jnp.sin(z[0] * x) + z[1]) ** 2) * 1e-6
+
+    g = _in_groups(f, 10)
+    z = jnp.asarray(np.random.default_rng(0).normal(size=(95, 2)))
+    ref = np.asarray(jax.vmap(f)(z))
+    for n in (1, 10, 11, 95):
+        assert np.allclose(jax.jit(jax.vmap(g))(z[:n]), ref[:n], rtol=1e-12, atol=0.)
+    assert np.allclose(jax.vmap(jax.vmap(g))(z.reshape(5, 19, 2)), ref.reshape(5, 19), rtol=1e-12, atol=0.)
+    assert np.isclose(g(z[0]), ref[0], rtol=1e-12)
+
+    def memory(h, n):
+        return jax.jit(jax.vmap(h)).lower(jnp.zeros((n, 2))).compile().memory_analysis().temp_size_in_bytes
+
+    assert memory(g, 1000) < 2 * memory(f, 10) < 0.1 * memory(f, 1000)
+
+
 @pytest.mark.slow
 def test_fit_recovers_nested_sampling(tmp_path):
     pri, data, truth = _two_instruments()

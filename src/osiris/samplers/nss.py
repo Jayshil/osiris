@@ -12,6 +12,19 @@ import jax.numpy as jnp
 __all__ = []
 
 
+def _in_groups(f, size):
+    """``f`` (one point -> scalar), which under ``jax.vmap`` over more than ``size`` points
+    evaluates them ``size`` at a time (:func:`jax.lax.map`), so that its memory does not grow
+    with their number. Up to ``size`` points: a plain ``vmap``."""
+    g = jax.custom_batching.custom_vmap(f)
+
+    @g.def_vmap
+    def rule(n, batched, z):
+        return (jax.vmap(f)(z) if n <= size else jax.lax.map(f, z, batch_size=size)), True
+
+    return g
+
+
 def _blackjax_nss(model, opts, ck=None, saved=None):
     """blackjax nested slice sampling (Yallup, Kroupa & Handley 2026) on the unconstrained ``z``.
 
@@ -21,6 +34,8 @@ def _blackjax_nss(model, opts, ck=None, saved=None):
     the run stops when the live points could add less than ``dlogz`` to
     ``lnZ`` (dynesty's criterion). Posterior draws are resampled from the
     weighted dead points (``nsamples``, default the effective sample size).
+    The likelihoods of the starting live points are computed ``num_delete`` at a time, as
+    in the steps, so the start needs no more memory than a step.
     ``ck``, ``saved``: :class:`~.checkpoint.Checkpoint` and its saved state (live
     points, integrator, dead points, key) to continue from.
     """
@@ -39,6 +54,8 @@ def _blackjax_nss(model, opts, ck=None, saved=None):
 
     def loglike(z):
         return model._log_likelihood(ps.constrain(z)[0], data)
+
+    loglike = _in_groups(loglike, ndel)      # all live points at once may not fit in memory
 
     algo = blackjax.nss(logprior_fn=logprior, loglikelihood_fn=loglike, num_inner_steps=ninner,
                         num_delete=ndel)
