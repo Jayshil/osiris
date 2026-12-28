@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=77.0", "wheel"]
+requires = ["setuptools>=77.0", "setuptools-scm>=8"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "osiris-exo"
-version = "0.1.0"
+dynamic = ["version"]              # from the git tag (setuptools-scm, below)
 description = "Light-curve and radial-velocity fits in JAX with a juliet-like front end"
 requires-python = ">=3.12"          # as jax >= 0.12
 readme = "README.md"
@@ -52,6 +52,10 @@ test = [
 
 [project.urls]
 repository = "https://github.com/Jayshil/osiris"
+
+# The version is the git tag of the release: v0.1.2 gives 0.1.2. Commits after a tag, or
+# uncommitted changes, give a development version (0.1.3.dev4+g1234abc), which PyPI rejects.
+[tool.setuptools_scm]
 
 [tool.setuptools.packages.find]
 where = ["src"]

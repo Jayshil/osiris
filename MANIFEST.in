@@ -1,0 +1,5 @@
+# setuptools-scm adds every file tracked by git to the sdist: leave out the documentation
+# (several MB of notebooks), the examples and the repository settings
+prune docs
+prune examples
+exclude .gitignore .readthedocs.yaml
