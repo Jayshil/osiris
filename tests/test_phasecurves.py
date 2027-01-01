@@ -95,6 +95,48 @@ def test_inhomogeneous_reflection_against_kelp(w0, wp, x1, x2, ag):
                                atol=1e-5 * np.max(np.asarray(fk)))
 
 
+def _six_cases(alpha, x1, x2):
+    """The three integrals of the inhomogeneous model written as Heng et al. (2021) Table 1:
+    six cases, with an antiderivative at every limit of each (18)."""
+    h = 0.5 * np.pi
+    ca, cb = alpha >= 0., alpha < 0.
+    a, b = alpha + x1, alpha + x2
+    cases = [(ca & (a >= h), [alpha - h, h]), (ca & (a < h) & (b >= h), [alpha - h, a]),
+             (ca & (b < h), [alpha - h, a, b, h]), (cb & (b <= -h), [-h, alpha + h]),
+             (cb & (a <= -h) & (b > -h), [b, alpha + h]), (cb & (a > -h), [-h, a, b, alpha + h])]
+    out = np.zeros((3, alpha.size))
+    for cond, angles in cases:
+        for i, phi in enumerate(angles):
+            val = pc._I(jnp.asarray(alpha), jnp.where(cond, phi, 0.))
+            out += np.where(cond, (-1.) ** (i + 1) * np.asarray(val), 0.)
+    return out
+
+
+def test_inhomogeneous_reflection_equals_its_six_cases():
+    """Four antiderivatives per point (the limits cut to the lit and visible longitudes) give
+    the values of the six cases of the paper, on random bands and at their limits."""
+    rng = np.random.default_rng(4)
+    alpha = np.concatenate([np.linspace(-3.1, 3.1, 301), [0.]])
+    bands = [np.sort(np.arcsin(rng.uniform(-1., 1., 2))) for _ in range(60)]
+    bands += [np.array(b) for b in ((-0.5 * np.pi, 0.5 * np.pi), (0.3, 0.3), (-0.5 * np.pi, 0.), (0.2, 0.5 * np.pi))]
+    h = 0.5 * np.pi
+    for x1, x2 in bands:
+        lo, hi = np.maximum(alpha - h, -h), np.minimum(alpha + h, h)
+        a, b = np.clip(alpha + x1, lo, hi), np.clip(alpha + x2, lo, hi)
+        I = [np.asarray(pc._I(jnp.asarray(alpha), jnp.asarray(q))) for q in (lo, hi, a, b)]
+        ref = _six_cases(alpha, x1, x2)
+        assert np.allclose((I[1] - I[0]) - (I[3] - I[2]), ref, rtol=0., atol=1e-12 * np.max(np.abs(ref)))
+        # the flux of the model is linear in them
+        w0, wp, g = 0.2, 0.6, 0.1
+        Pstar, P0 = pc._henyey_greenstein(g, jnp.cos(jnp.abs(alpha)))
+        (RS, _, RL, RC), (RSp, _, RLp, RCp) = pc._rho(w0, P0, Pstar), pc._rho(wp, P0, Pstar)
+        psi = pc._sobolev_psi(jnp.abs(jnp.asarray(alpha)))
+        F = sum(c * (w0 * R * q + wp * Rp * i) for c, R, Rp, q, i in zip(
+            (np.pi / 16., np.pi / 12., 3. * np.pi / 64.), (RS, RL, RC), (RSp, RLp, RCp), psi, ref))
+        mine = np.asarray(pc._inhomogeneous_sobolev(jnp.asarray(alpha), w0, wp, x1, x2, g))
+        assert np.allclose(mine, np.asarray(F), rtol=0., atol=1e-11 * np.max(np.abs(mine)))
+
+
 def test_inhomogeneous_reflection_smooth_and_finite():
     """No step at full phase (kelp counts the band twice at alpha = 0), the flux vanishes
     smoothly at the transit, gradients are finite everywhere."""

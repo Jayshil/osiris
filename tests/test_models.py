@@ -6,6 +6,7 @@ and tolerances. Every model is built through the front end, ``osiris.load(...).m
 juliet gets the same arrays and priors (:mod:`_juliet_ref`).
 """
 import os
+import pickle
 import warnings
 
 import numpy as np
@@ -855,6 +856,85 @@ def test_radial_velocities_against_juliet(tmp_path, monkeypatch):
 
 
 
+def test_stacked_gps_equal_tinygp():
+    """Celerite log-likelihoods of several datasets in one loop (as on a GPU): tinygp's values
+    and gradients, for every celerite kernel, datasets of different lengths, one point, repeated
+    and widely spaced regressors, and padded points of batched fits."""
+    from tinygp import GaussianProcess
+    from osiris.models import gp as G
+    P = dict(sigma=0.8, timescale=2., rho=0.7, S0=0.3, Q=1.4, omega0=5., B=0.6, L=3., Prot=1.3, C=0.4, Q0=0.8,
+             period=1.7, f=0.5, dQ=0.6, S01=0.2, Q1=0.9, rho1=0.5, S02=0.4, Q2=2., rho2=1.9)
+    rng = np.random.default_rng(1)
+    X = [jnp.asarray(np.sort(rng.uniform(0., 10., n))) for n in (1, 16, 37, 90)]
+    X += [jnp.asarray(np.repeat(np.arange(12.), 3)), jnp.asarray(np.concatenate([X[2], X[2] + 1e4]))]
+    r = [jnp.asarray(rng.normal(size=x.size)) for x in X]
+    v = [jnp.asarray(rng.uniform(0.01, 0.5, x.size)).at[x.size // 2 + 1:].set(1e20 if i == 3 else 0.1)
+         for i, x in enumerate(X)]
+    assert len(G.QUASISEP) == 9
+    for name in G.QUASISEP:
+        ps = [{k: P[k] * (1. + 0.1 * i) for k in G.KERNELS[name]} for i in range(len(X))]
+
+        def one_by_one(ps, r, v, X=X):
+            return jnp.stack([GaussianProcess(G.build_kernel(name, p), x, diag=vi).log_probability(ri)
+                              for p, x, ri, vi in zip(ps, X, r, v)])
+
+        def stacked(ps, r, v, X=X):
+            return G.stacked_log_likelihoods(name, ps, X, r, v)
+
+        a, b = np.asarray(one_by_one(ps, r, v)), np.asarray(jax.jit(stacked)(ps, r, v))
+        assert np.all(np.isfinite(a)) and np.allclose(b, a, rtol=1e-11, atol=1e-10), name
+        some = [[q[i] for i in (0, 2, 4)] for q in (ps, r, v, X)]         # (gradients are slow to compile)
+        ga, gb = (jax.tree.leaves(jax.jit(jax.grad(lambda *q: f(*q).sum(), argnums=(0, 1, 2)))(*some))
+                  for f in (one_by_one, stacked))
+        for x, y in zip(ga, gb):
+            assert np.all(np.isfinite(x)) and np.allclose(y, x, rtol=1e-8, atol=1e-8 * np.max(np.abs(x)) + 1e-12), name
+
+
+def test_stacked_gp_groups():
+    from osiris.models.gp import stack_groups
+    sizes = [100, 20000, 900, 3000, 110, 100]
+    groups = stack_groups(sizes)
+    assert groups == [[1, 3], [2], [4, 0, 5]]
+    assert all(max(sizes[i] for i in g) <= 8 * min(sizes[i] for i in g) for g in groups)
+    assert stack_groups([]) == []
+
+
+def test_stacked_gps_in_the_model(tmp_path, monkeypatch):
+    """The model's log-likelihood and gradient with the GPs in one loop: light curves with
+    shared and own kernel parameters, another celerite kernel, a dense one and none, and an RV
+    instrument."""
+    from osiris.models import gp as G
+    assert G.STACK is None and G.use_stacked() == (jax.default_backend() != 'cpu')
+    names = ['V1', 'V2', 'V3', 'V4', 'V5', 'V6']
+    lcs = {n: _lc(T0 + np.linspace(-0.12, 0.12, 60 + 37 * i), i) for i, n in enumerate(names)}
+    pri = dict(_transit_priors(names),
+               GP_sigma_V1_V2=('loguniform', [1e-5, 1e-3]), GP_rho_V1_V2=('loguniform', [1e-3, 1.]),
+               GP_sigma_V3=('loguniform', [1e-5, 1e-3]), GP_rho_V3=('loguniform', [1e-3, 1.]),
+               GP_sigma_V4=('loguniform', [1e-9, 1e-5]), GP_timescale_V4=('loguniform', [1., 1000.]),
+               GP_sigma_V5=('loguniform', [10., 1000.]), GP_malpha0_V5=('loguniform', [1., 1e3]))
+    m = _load(lcs, pri, tmp_path, gp={n: 'time' for n in names[:5]}).model()
+    _check_stacked(m, monkeypatch, stacked=4)
+    rvd = _rv_systematics_data()
+    pri = dict(_rv_systematics_priors(), **RV_GP_PRIORS['CeleriteMaternKernel'][1])
+    _check_stacked(_rv_load(rvd, pri, tmp_path, gp='time').model(), monkeypatch, stacked=1)
+
+
+def _check_stacked(m, monkeypatch, stacked):
+    from osiris.models import gp as G
+    z = jnp.asarray([m.prior_set.unconstrain(x) for x in m.prior_set.sample(np.random.default_rng(2), 12)])
+    out, calls, real = [], [], G.stacked_log_likelihoods
+    monkeypatch.setattr(G, 'stacked_log_likelihoods', lambda *a, **k: calls.append(len(a[2])) or real(*a, **k))
+    for s in (False, True):
+        monkeypatch.setattr(G, 'STACK', s)
+        out.append([np.asarray(q) for q in jax.jit(jax.vmap(jax.value_and_grad(lambda q: m._log_density(q))))(z)])
+        assert sum(calls) == (stacked if s else 0)
+    (la, ga), (lb, gb) = out
+    ok = np.isfinite(la)
+    assert ok.sum() >= 5 and np.array_equal(ok, np.isfinite(lb))
+    assert np.allclose(lb[ok], la[ok], rtol=1e-10)
+    assert np.allclose(gb[ok], ga[ok], rtol=1e-6, atol=1e-6 * np.max(np.abs(ga[ok])))
+
+
 # RV GP priors of every juliet kernel (amplitudes in m/s, timescales in days; the george
 # kernels' sigma in m/s: juliet's sigma_factor is 1 for RVs)
 RV_GP_PRIORS = {
@@ -1265,6 +1345,40 @@ def test_nuts_checkpoint_keyboard_interrupt(tmp_path, monkeypatch):
     assert np.array_equal(res.samples, ref.samples)
 
 
+@pytest.mark.parametrize('ndim, nlive, ndel, ninner', [(1, 30, 3, 5), (4, 80, 20, 25)])
+def test_nss_chains_without_waiting_give_the_points_of_blackjax(ndim, nlive, ndel, ninner):
+    """The slice moves of blackjax-nss, whose chains do not wait for each other, give exactly
+    the points of blackjax's own nested slice sampler, with the same number of likelihoods and
+    fewer batches."""
+    import blackjax
+    from osiris.samplers.nss import _algorithm
+    A = np.random.default_rng(0).normal(size=(ndim, ndim))
+    P = jnp.asarray(A @ A.T + 0.1 * np.eye(ndim))
+
+    def logprior(z):
+        return -0.5 * jnp.sum(z ** 2)
+
+    def loglike(z):                               # -inf in part of the space, as for invalid models
+        return jnp.where(z[0] < -1.5, -jnp.inf, -50. * (z - 0.3) @ P @ (z - 0.3) + jnp.sin(5. * z[0]))
+
+    ref = blackjax.nss(logprior_fn=logprior, loglikelihood_fn=loglike, num_inner_steps=ninner, num_delete=ndel)
+    new = _algorithm(logprior, loglike, ninner, ndel)
+    z0 = jax.random.normal(jax.random.PRNGKey(1), (nlive, ndim))
+    key = jax.random.PRNGKey(2)
+    a, b = ref.init(z0, rng_key=key), new.init(z0, rng_key=key)
+    step_a, step_b, batches = jax.jit(ref.step), jax.jit(new.step), np.zeros(2)
+    for _ in range(25):
+        key, k = jax.random.split(key)
+        (a, ia), (b, ib) = step_a(k, a), step_b(k, b)
+        u, w = ia.update_info, ib.update_info
+        assert np.array_equal((u.num_expansions + u.num_shrink + 2).sum(1), w['likelihoods'])
+        # waiting: at least the slowest chain of every move
+        batches += (u.num_expansions + u.num_shrink + 2).max(0).sum(), w['iterations']
+    assert batches[1] < batches[0]
+    for x, y in zip(jax.tree.leaves((a.particles, a.integrator)), jax.tree.leaves((b.particles, b.integrator))):
+        assert np.allclose(x, y, rtol=1e-10, atol=1e-12, equal_nan=True)
+
+
 @pytest.mark.slow
 def test_nss_checkpoint_resume_same_draws(tmp_path, monkeypatch):
     from osiris.samplers import run_sampler
@@ -1277,6 +1391,16 @@ def test_nss_checkpoint_resume_same_draws(tmp_path, monkeypatch):
         _crash_after(mp, 7)
         with pytest.raises(_Crash):
             run_sampler(m, 'blackjax-nss', checkpoint=folder, **o)
+    # the dead points alone are kept; checkpoints of earlier versions also hold the diagnostics
+    # of every slice move, and still resume
+    path = os.path.join(folder, 'checkpoint.pkl')
+    with open(path, 'rb') as f:
+        rec = pickle.load(f)
+    dead = rec['payload']['dead']
+    assert len(dead) == rec['payload']['nstep'] and all(d.update_info is None for d in dead)
+    rec['payload']['dead'] = [d._replace(update_info=dict(num_shrink=np.ones((6, 20)))) for d in dead]
+    with open(path, 'wb') as f:
+        pickle.dump(rec, f)
     # max_steps may change; nlive may not
     with pytest.raises(RuntimeError, match='nlive'):
         run_sampler(m, 'blackjax-nss', checkpoint=folder, **dict(o, nlive=70))

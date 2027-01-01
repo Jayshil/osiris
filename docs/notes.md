@@ -1421,3 +1421,153 @@ again adds nothing).
   Test: `test_finished_run_and_other_options`.
 - Version 0.1.0; Python >= 3.12 (jax >= 0.12 has no release for 3.11).
 - `licenses/`: juliet (MIT) and pycheops (GPL-3.0-or-later, `lcbin`) next to kelp.
+
+### 3.22 Speed of `blackjax-nss` on large fits, and the NUTS start (2026-12-31)
+
+**Status: the four changes for NSS are implemented (approved by the user, 2026-12-31) and
+checked on a CPU and timed on a GPU; no fit has been run with them yet. The NUTS start is not
+changed.** Numbers are marked *measured* or *estimated*.
+
+**What happened.** Four fits of LTT 9779 b (the `ltt9779b` project, `nlive=2000`, other options
+at their defaults) ran on a V100 (32 GB) for about 21 h. No errors, finite likelihoods, `ln Z`
+rising, checkpoints written, but (*measured*, from the checkpoints):
+
+| fit | free parameters | data | steps in ~21 h | per step | steps needed (*estimated*) |
+| --- | --- | --- | --- | --- | --- |
+| CHEOPS `p4_2` (kelp homogeneous) | 101 | 18388 points, 32 visits, GP each | 23 | 54 min | ~4400 (~165 d) |
+| CHEOPS `p4_3` (kelp inhomogeneous) | 104 | the same | 19 | 67 min | ~4400 (~200 d) |
+| TESS `p1_4` (thermal + homogeneous) | 27 | 76683 points, no GP | 560 | 2.3 min | ~1330 (~2 d) |
+| TESS `p1_5` (thermal + inhomogeneous) | 30 | the same | 110 | 11.8 min | ~1310 (~11 d) |
+
+Steps needed: a step that replaces 200 of 2000 points shrinks ln X by 0.105; the CHEOPS end
+point (ln X = -463) is that of an earlier juliet fit of nearly the same model, the TESS one
+(information ~130 nats) comes from a Laplace approximation.
+
+**Why, against juliet.** An earlier juliet fit of `p4_2`'s model (dynamic dynesty, `rwalk`,
+1000 live points, 14 cores) used 52.9 million likelihoods, ~4.5 h (*estimated* from 4.3 ms per
+likelihood):
+
+| | juliet rwalk | osiris NSS, V100 | factor |
+| --- | --- | --- | --- |
+| likelihoods per new point | 116 | ~2475 (505 slice moves x 4.9) | 21 |
+| new points | 457000 | ~880000 | 2 |
+| lockstep waiting | - | x2.5 | 2.5 |
+| likelihoods per second | ~3300 | ~385 | 8 |
+
+- *Slice moves*: default `5 x ndim`. dynesty's `rwalk` makes `ndim + 20` proposals of one
+  likelihood each (its budget is shorter, it is not more efficient: about half are rejected and
+  the steps are small); its `rslice` makes `ndim + 3` moves.
+- *Lockstep*: the chains are vmapped, so every slice move waits for the slowest chain (6262
+  batches per step where a chain needs 2475).
+- *GP*: tinygp's quasiseparable solver is a recursion over the points (two `lax.scan` per
+  visit), and the visits follow one another: 36776 sequential iterations per likelihood. A GPU
+  spends ~14 us on each whatever the batch: ~0.5 s per batch of 200, against 0.15-0.18 s on
+  the CPU of this Mac.
+- *Inhomogeneous reflection*: `_inhomogeneous_sobolev` evaluates 18 antiderivatives per point
+  (six geometric cases) of which at most 4 are used.
+- *Diagnostics*: the dead points keep blackjax's `update_info` (3.3 MB per step for `p4_2`, ~15
+  GB over a run), on the GPU and in every checkpoint. It is not used.
+
+**Why the tests did not show it.** They check correctness on small problems: 5 parameters and
+200 points against dynesty (~20 s), ~15 parameters and 550 points without a GP (223 s). The cost
+grows roughly as ndim^2 x points x nlive; scaled to `p4_2` it is over a month on the CPU too
+(*estimated*). These notes hold no GPU timing of a fit.
+
+**Changes for NSS (all in osiris, blackjax unchanged).**
+
+1. *GP of all visits together, on GPUs only*: datasets with the same celerite kernel are padded
+   to one length (the masks of `fit_many`), stacked and solved in one scan (factorisation and
+   solve in the same loop, `unroll=16`): 119 iterations instead of 36776. Prototype *measured*:
+   the same likelihood to 5e-13 (relative); on a CPU 3x slower (0.54 against 0.18 s per 200), so
+   the CPU keeps the present code. The GPU speed is not measured. Affects all samplers.
+2. *Chains that do not wait*: an `update_strategy` for blackjax's NSS kernel (a public hook) in
+   which each chain keeps its own place in the slice move, one likelihood per chain and
+   iteration. ~2.4x fewer batches (*estimated* from the checkpoints). The random keys can be
+   used as now, so the draws should stay the same: that is the test. NSS only, CPU and GPU.
+3. *Inhomogeneous reflection with 4 antiderivatives*: the same formula. Prototype *measured*:
+   equal to 4e-14 of the peak over 200 random parameter sets; 3.7x faster for that part, 1.5x
+   (`p4_3`) and 1.7x (`p1_5`) for the whole likelihood on the CPU. All samplers, CPU and GPU.
+4. *Drop `update_info`* from the dead points. Memory and checkpoint size, not speed. Checkpoints
+   of runs started before must still resume.
+
+*Implemented* (2026-12-31):
+
+- 1: `models/gp.py` `stacked_log_likelihoods` (used by `_log_likelihood` for light curves and RVs
+  when `jax.default_backend()` is not the CPU; `gp.STACK = True/False` forces it). Datasets are
+  grouped by kernel and by length (within a factor 8, to limit the padding). The padded points
+  come last and carry weight 0, so no huge variance has to be subtracted again. Decreasing
+  regressors stay with tinygp. Checked for all nine celerite kernels, with gradients. The arrays
+  of the padded datasets take more memory: 0.42 instead of 0.25 GB for 40 likelihoods of `p4_2`.
+- 2: `samplers/nss.py` `_update_without_waiting`. The points are identical, bit for bit, to those
+  of `blackjax.nss` in three toy problems (60 steps each), with the same number of likelihoods
+  per chain.
+- 3: `_inhomogeneous_sobolev`. It also removes a double count of the old code at exactly alpha = 0
+  with a band ending at exactly x2 = pi/2 (0.230 instead of 0.132; one point, not in the
+  normalisation grid, so no effect on fits with sampled longitudes).
+- 4: the dead points are kept without `update_info`; older checkpoints still resume.
+- Tests: the whole suite was run, slow tests included. All pass (among them `ln Z` against dynesty,
+  against NUTS + importance sampling, and SMC against NSS) except nine comparisons with juliet,
+  which fail in the same way on the code before these changes (commit ea58298): `test_gp_kernels_against_juliet` and
+  `test_rv_linear_and_gp_kernels_against_juliet` (`CeleriteDoubleSHOKernel`, `SEKernel`,
+  `ExpSineSquaredSEKernel`), `test_lc_evaluate_against_juliet`, `test_rv_evaluate_against_juliet`,
+  `test_rv_gp_and_linear_evaluate_against_juliet`. The environment has juliet 2.2.11 since
+  2026-12-27 (osiris follows 2.2.10), whose double SHO uses another `omega2`; the other causes are
+  not looked into yet.
+- Log-likelihoods of `p4_2`, `p4_3` (GPs forced into one loop) and `p1_5` at prior draws, old
+  against new: equal to 2e-15, 2e-15 and 0 (relative).
+
+Then a short GPU test (likelihoods per second at batches of 200, 500 and 1000, old and new code;
+a few NSS steps; `cluster/gpu_test.py` of the `ltt9779b` project) before any long run. *Estimated* for `p4_2` with `nlive=1000`,
+`num_delete=500` and 5000 likelihoods per second: ~1 day with 2 x ndim slice moves, ~2.5 days
+with 5 x ndim.
+
+**GPU test** (job 31182306, V100-SXM2-32GB, 2026-12-31; *measured*). Old and new likelihoods agree
+to 2e-15 on the GPU too. Time of one batch of likelihoods, old -> new:
+
+| fit | 200 | 500 | 1000 |
+| --- | --- | --- | --- |
+| `p4_2` | 445 -> 98 ms | 480 -> 181 ms | 579 -> 333 ms |
+| `p4_3` | 522 -> 108 ms | 649 -> 206 ms | 1008 -> 385 ms |
+| `p1_5` | 305 -> 88 ms | 1082 -> 352 ms | out of memory (43 GB) |
+| `p1_4` | 69 -> 70 ms | 182 -> 182 ms | out of memory (43 GB) |
+
+One sampler step (200 new points, 5 slice moves, the same random numbers and the same number of
+likelihoods): `p4_2` 32.7 -> 3.1 s (10.5x), `p1_5` 22.8 -> 3.0 s (7.7x), `p1_4` 5.4 -> 2.3 s (2.3x);
+`p4_3` 3.3 s (the old run reached the 20 min limit of the test while compiling). Steps of 500:
+`p4_2` 40.6 -> 7.1 s, `p4_3` 6.8 s, `p1_5` 12.7 s, `p1_4` 6.2 s (both out of memory before).
+
+- `_UNROLL` of 4, 16 or 64: 171, 181, 182 ms (`p4_2`, 500): the GP loop no longer sets the time. What
+  does is not known (it would need a profile). 2760 likelihoods per second, not the 5000 assumed.
+- For the TESS fits batches of 200 are the best: 500 is slower per likelihood for `p1_5`.
+- *Estimated* fits (4.94 likelihoods per slice move, +4-6% for the wait at the end of a step):
+  `p4_2` with `nlive=1000`, `num_delete=500` 1.5 d with 2 x ndim moves, 3.6 d with 5 x ndim; `p4_3`
+  1.7 and 4.2 d; `p1_5` with its present options ~1 d. At `nlive=1000`, `num_delete=500` the
+  statistical scatter of `ln Z` alone is ~0.8 for the CHEOPS fits (463 nats of compression).
+
+Not planned: an `rwalk` nested sampler (the user, 2026-12-31). blackjax has random-walk MCMC
+kernels (`rmh`, `additive_step_random_walk`, `irmh`) but no nested sampler built on them.
+
+**The evidence itself is the open risk.** Plan 12.4 and 3.6 above: NSS underestimates `ln Z`
+with wide log-uniform jitter priors and few slice moves (-0.9 at 5 x ndim for one dataset, fine
+at 100 x ndim; in 40-D "needle" toys every nested sampler missed the needle, NUTS + importance
+sampling did not). These CHEOPS fits have 32 jitters with LU(0.1, 1e4) ppm. So fewer slice moves
+make a fit faster but may bias `ln Z` more: choose the number by a convergence test, repeat with
+another seed, and compare with NUTS + importance sampling (Pareto k). Narrower jitter priors
+would help; that is a choice for the analysis.
+
+**NUTS start (after NSS).** On `p4_2` `find_start` fails: of the 8 starts five reach `maxiter`
+(3000) and the best stops after 62 iterations at ln posterior 121770.3, with a Hessian that is
+not positive definite (370 s on the CPU).
+
+- Cause: the unconstrained coordinates have very different scales (Hessian eigenvalues 0.6 to
+  7e10), and SciPy's default `ftol` (2.2e-9, relative) stops at a gain of ~3e-4 when |ln
+  posterior| is 1.2e5.
+- Fix tried on that start: scale every coordinate by its curvature (central differences of the
+  gradient), then L-BFGS with `ftol=1e-15`: 122327.7 (+557) in 156 iterations, positive definite
+  Hessian; seven more rounds gained nothing. The Hessian from gradient differences took 39 s
+  instead of ~160 s.
+- NUTS from there: ~3 s per draw during the warmup (4 chains, CPU), so ~2 h for 1000 + 1000
+  (*estimated*); from the present start ~36 s for the first 5 draws. Both runs were stopped in
+  the warmup: convergence is not checked. Not tried on the random starts.
+- `find_start` also serves `fit_many` and the eclipse-map basis (`mapfit.py`).
+- Needed for `ln Z` too, as the NUTS + importance sampling check above depends on it.

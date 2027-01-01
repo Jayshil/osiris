@@ -58,8 +58,11 @@ exact (juliet uses george's approximate HODLR solver by default).
 
 Ported from jstark ``fitting/jaxfit/gp.py`` (commit 4b13bd2).
 """
+import math
+
 import numpy as np
 
+import jax
 import jax.numpy as jnp
 
 # GP kernels of osiris that juliet does not have: {kernel: variables}
@@ -69,9 +72,15 @@ JAX_ONLY_GP = {
 }
 
 __all__ = ['JAX_ONLY_GP', 'KERNELS', 'QUASISEP', 'JAX_ONLY', 'find_kernel', 'build_kernel', 'relabel',
-           'MATERN_EPS']
+           'MATERN_EPS', 'use_stacked', 'stack_groups', 'stacked_log_likelihoods']
 
 MATERN_EPS = 0.01        # juliet's default matern_eps
+
+# Celerite likelihoods of several datasets in one loop (stacked_log_likelihoods): True, False or
+# None (on GPUs and TPUs only: on a CPU the padding makes it ~3 times slower than one by one)
+STACK = None
+_UNROLL = 16             # points per iteration of that loop
+_SPREAD = 8              # longest / shortest dataset of one group, at most (limits the padding)
 
 # juliet's kernel variables (juliet.fit.gaussian_process.all_kernel_variables)
 KERNELS = {
@@ -237,3 +246,79 @@ def check_sorted(name, X, inst):
         d = np.diff(X)
         if not (np.all(d >= 0) or np.all(d <= 0)):
             raise ValueError(f'Dataset {inst}: the GP regressor of {name} must be sorted.')
+
+
+# ----------------------------------------------------------------------
+# Celerite likelihoods of several datasets at once (GPUs)
+# ----------------------------------------------------------------------
+def use_stacked():
+    """Whether the celerite likelihoods of the datasets are computed together
+    (:func:`stacked_log_likelihoods`): ``STACK``, by default on accelerators only."""
+    return jax.default_backend() != 'cpu' if STACK is None else bool(STACK)
+
+
+def stack_groups(sizes):
+    """Groups of datasets (lists of indices) for :func:`stacked_log_likelihoods`, from their
+    numbers of points: the longest first, each group with lengths within a factor ``_SPREAD``."""
+    groups = []
+    for i in sorted(range(len(sizes)), key=lambda i: -sizes[i]):
+        if groups and sizes[i] * _SPREAD >= sizes[groups[-1][0]]:
+            groups[-1].append(i)
+        else:
+            groups.append([i])
+    return groups
+
+
+def stacked_log_likelihoods(name, params, X, r, variance, sigma_factor=1e-6):
+    """GP log-likelihoods of several datasets with the same celerite kernel ``name``, in one
+    loop over the points.
+
+    The factorisation of a quasiseparable matrix is a recursion over the points, which a GPU
+    runs as one small program per iteration whatever the number of datasets: tinygp's two loops
+    (factorisation, solution) per dataset, one dataset after the other, leave it idle. Here the
+    datasets are padded to one length and advance together, both recursions share a loop, and
+    ``_UNROLL`` points make one iteration. The padded points come last and are not counted, so
+    the values are tinygp's.
+
+    Parameters
+    ----------
+    params : list of dict
+        ``{variable: value}`` of the kernel of every dataset.
+    X, r, variance : lists of 1D arrays
+        Increasing regressors, residuals and white-noise variances of every dataset.
+
+    Returns
+    -------
+    array, one log-likelihood per dataset (nan if its matrix is not positive definite).
+    """
+    n = max(x.shape[0] for x in X)
+    n = _UNROLL * math.ceil(n / _UNROLL)
+
+    def stack(arrays, fill):
+        return jnp.stack([jnp.concatenate([a, jnp.broadcast_to(fill(a), (n - a.shape[0],))]) for a in arrays])
+
+    Xs, rs = stack(X, lambda a: a[-1]), stack(r, lambda a: 0.)
+    vs = stack(variance, lambda a: 1.)
+    use = jnp.asarray(np.arange(n) < np.array([x.shape[0] for x in X])[:, None], float)
+    ps = {k: jnp.stack([jnp.asarray(p[k], float) for p in params]) for k in params[0]}
+
+    def one(p, x, r, v, w):
+        m = build_kernel(name, p, sigma_factor).to_symm_qsm(x)
+
+        def point(carry, now):
+            f, g, s = carry                 # as in tinygp: SymmQSM.cholesky, LowerTriQSM.solve
+            d, p, q, a, r, w = now
+            c2 = d - p @ f @ p
+            c = jnp.sqrt(c2)
+            fa = f @ a.T
+            u = (q - p @ fa) / c
+            y = (r - p @ g) / c
+            return (a @ fa + jnp.outer(u, u), a @ g + u * y, s + w * (jnp.log(c2) + y ** 2)), None
+
+        k = m.lower.q.shape[1]
+        start = (jnp.zeros((k, k)), jnp.zeros(k), jnp.zeros(()))
+        (_, _, s), _ = jax.lax.scan(point, start, (m.diag.d + v, m.lower.p, m.lower.q, m.lower.a, r, w),
+                                    unroll=_UNROLL)
+        return -0.5 * (s + jnp.sum(w) * math.log(2. * math.pi))
+
+    return jax.vmap(one)(ps, Xs, rs, vs, use)

@@ -1488,6 +1488,28 @@ class JaxModel:
         X = _gp.scale_input(cfg['gp'], p, d['G'])
         return GaussianProcess(kern, X, diag=variance)
 
+    def _stackable(self, inst):
+        """Whether the GP likelihood of an instrument is computed with those of the others
+        (:func:`.gp.stacked_log_likelihoods`): celerite kernels, on accelerators."""
+        if self.instrument_config(inst)['gp'] not in _gp.QUASISEP or not _gp.use_stacked():
+            return False
+        G = np.asarray((self.rv_data if inst in self.rv_inst_config else self.data)[inst]['G'])
+        return bool(G[-1] >= G[0])            # decreasing regressors: left to tinygp
+
+    def _stacked_gps(self, pv, stack):
+        """Sum of the GP log-likelihoods of ``stack``, a list of ``(instrument, regressor,
+        residuals, variance)``, computed together where the kernels are the same."""
+        ll, kinds = 0., {}
+        for s in stack:
+            cfg = self.instrument_config(s[0])
+            kinds.setdefault((cfg['gp'], cfg['gp_scale']), []).append(s)
+        for (name, scale), items in kinds.items():
+            for g in _gp.stack_groups([s[2].shape[0] for s in items]):
+                insts, X, r, var = zip(*(items[i] for i in g))
+                p = [{v: pv[k] for v, k in self.instrument_config(n)['gp_params'].items()} for n in insts]
+                ll = ll + jnp.sum(_gp.stacked_log_likelihoods(name, p, X, r, var, scale))
+        return ll
+
     def gp_prediction(self, pv, inst, data=None, comp=None):
         """GP mean at the data given the residuals of the deterministic model (juliet's
         ``GP.predict(residuals, X)``) of a light-curve dataset or an RV instrument; zeros
@@ -1536,6 +1558,7 @@ class JaxModel:
         pv = self.params(x, fixed)
         data = self.data if data is None else data
         ll, valid = 0., jnp.asarray(True)
+        stack = []                 # datasets whose GP likelihoods are computed together (GPUs)
         for n in self.names:
             d = data[n]
             c = self.components(pv, n, d)
@@ -1556,8 +1579,10 @@ class JaxModel:
                     # padded points: zero residual and a huge variance, so they decouple from the
                     # data; their own log-determinant and normalisation terms are taken off
                     var = jnp.where(m, var, _PAD_VARIANCE)
-                gp = self._gp(pv, n, d, var)
-                ll = ll + gp.log_probability(r)
+                if self._stackable(n):
+                    stack.append((n, d['G'], r, var))
+                else:
+                    ll = ll + self._gp(pv, n, d, var).log_probability(r)
                 if m is not None:
                     ll = ll + 0.5 * jnp.sum(~m) * (_LOG2PI + np.log(_PAD_VARIANCE))
             valid = valid & c['valid']
@@ -1573,18 +1598,22 @@ class JaxModel:
                     m = m > 0.5
                     r = jnp.where(m, r, 0.)
                     var = jnp.where(m, var, _PAD_VARIANCE) if self.rv_inst_config[n]['gp'] is not None else var
-                gp = self._gp(pv, n, rd[n], var)
-                if gp is None:
+                if self.rv_inst_config[n]['gp'] is None:
                     terms = jnp.log(var) + r ** 2 / var
                     if m is None:
                         ll = ll - 0.5 * (r.size * _LOG2PI + jnp.sum(terms))
                     else:
                         ll = ll - 0.5 * (jnp.sum(m) * _LOG2PI + jnp.sum(jnp.where(m, terms, 0.)))
                 else:
-                    ll = ll + gp.log_probability(r)
+                    if self._stackable(n):
+                        stack.append((n, rd[n]['G'], r, var))
+                    else:
+                        ll = ll + self._gp(pv, n, rd[n], var).log_probability(r)
                     if m is not None:
                         ll = ll + 0.5 * jnp.sum(~m) * (_LOG2PI + np.log(_PAD_VARIANCE))
                 valid = valid & c['valid']
+        if stack:
+            ll = ll + self._stacked_gps(pv, stack)
         if self.extra_loglikelihood is not None:
             ll = ll + jnp.asarray(self.extra_loglikelihood(self._with_aliases(pv)), float)
         ll = jnp.where(valid, ll, -jnp.inf)

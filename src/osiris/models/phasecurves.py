@@ -257,32 +257,13 @@ def _inhomogeneous_sobolev(alpha, w0, wp, x1, x2, g):
     RSp, _, RLp, RCp = _rho(wp, P0, Pstar)
     psi_s, psi_l, psi_c = _sobolev_psi(abs_a)
     h = 0.5 * jnp.pi
-    ca = -h <= alpha - h
-    cb = alpha + h < h          # kelp: <=, which counts alpha = 0 twice (kelp is NaN there)
-    conditions = [
-        ca & (alpha - h <= h) & (h <= alpha + x1) & (alpha + x1 <= alpha + x2),
-        ca & (alpha - h <= alpha + x1) & (alpha + x1 <= h) & (h <= alpha + x2),
-        ca & (alpha - h <= alpha + x1) & (alpha + x1 <= alpha + x2) & (alpha + x2 <= h),
-        cb & (alpha + x1 <= alpha + x2) & (alpha + x2 <= -h) & (-h <= alpha + h),
-        cb & (alpha + x1 <= -h) & (-h <= alpha + x2) & (alpha + x2 <= alpha + h),
-        cb & (-h <= alpha + x1) & (alpha + x1 <= alpha + x2) & (alpha + x2 <= alpha + h),
-    ]
-    angles = [
-        [alpha - h, h],
-        [alpha - h, alpha + x1],
-        [alpha - h, alpha + x1, alpha + x2, h],
-        [-h, alpha + h],
-        [alpha + x2, alpha + h],
-        [-h, alpha + x1, alpha + x2, alpha + h],
-    ]
-    ps = pl = pc = 0.
-    for cond, angs in zip(conditions, angles):
-        for i, phi in enumerate(angs):
-            sign = (-1.) ** (i + 1)
-            IS, IL, IC = _I(alpha, jnp.where(cond, phi, 0.))
-            ps = ps + jnp.where(cond, sign * IS, 0.)
-            pl = pl + jnp.where(cond, sign * IL, 0.)
-            pc = pc + jnp.where(cond, sign * IC, 0.)
+    # Table 1 of Heng et al. (its six cases): the longitudes that are lit and visible, [lo, hi],
+    # without the band [x1, x2] (at alpha + x in these coordinates, cut to [lo, hi])
+    pos = alpha >= 0.
+    lo, hi = jnp.where(pos, alpha - h, -h), jnp.where(pos, h, alpha + h)
+    a, b = jnp.clip(alpha + x1, lo, hi), jnp.clip(alpha + x2, lo, hi)
+    at = [_I(alpha, phi) for phi in (lo, hi, a, b)]
+    ps, pl, pc = ((Ihi - Ilo) - (Ib - Ia) for Ilo, Ihi, Ia, Ib in zip(*at))
     FS = jnp.pi / 16. * (w0 * RS * psi_s + wp * RSp * ps)
     FL = jnp.pi / 12. * (w0 * RL * psi_l + wp * RLp * pl)
     FC = 3. * jnp.pi / 64. * (w0 * RC * psi_c + wp * RCp * pc)
