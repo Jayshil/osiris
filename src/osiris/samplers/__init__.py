@@ -5,13 +5,13 @@ Every sampler works on the unconstrained parameters ``z`` of a
 :class:`~osiris.distributions.PriorSet` (``JaxModel.log_density``), so the
 chains never hit a prior boundary.
 
-Starting points (``init='map'``, default): the maximum of the posterior
-from L-BFGS runs started at the prior centre and at ``nstart - 1`` prior
-draws; each chain then starts at a draw from the Laplace approximation
-around it. The samplers work in coordinates whitened by that approximation
-(``u = L^-1 (z - z_map)``, ``L L^T`` the Laplace covariance), where all
-scales are about 1. ``init='prior'`` starts the chains at prior draws
-instead (whitened with the Hessian at the best of them).
+Starting points (``init='map'``, default): the maximum of the posterior from
+L-BFGS runs started at the prior centre and at ``nstart - 1`` prior draws, the
+best one refined in scaled coordinates; each chain then starts at a draw from
+the Laplace approximation around it. The samplers work in coordinates whitened
+by that approximation (``u = L^-1 (z - z_map)``, ``L L^T`` the Laplace
+covariance), where all scales are about 1. ``init='prior'`` starts the chains
+at prior draws instead (whitened with the Hessian at the best of them).
 
 Checkpoints (:mod:`.checkpoint`): with a folder, a run saves its state there
 every ``checkpoint_every`` seconds (and on Ctrl-C) and the next run with the
@@ -49,9 +49,16 @@ EVIDENCE_SAMPLERS = ('blackjax-nss', 'blackjax-smc')
 # (target_accept 0.9 and a dense mass matrix: transit models curve sharply at the contact
 # points, and b, a/R*, Rp/R* and the limb darkening are correlated; on a 600-point transit with a
 # ramp, 0.8 and a diagonal mass gave 39 divergences and ESS ~120 for b and a, these ESS ~1200)
+# dense_mass None: dense, except for numpyro-nuts from DENSE_MAX free parameters on
 OPTIONS = dict(nchains=4, nwarmup=1000, nsamples=1000, seed=0, target_accept=0.9,
-               max_tree_depth=10, dense_mass=True, chain_method='vectorized', init='map',
+               max_tree_depth=10, dense_mass=None, chain_method='vectorized', init='map',
                nstart=8, progress=True, checkpoint_every=600.)
+
+# Both NUTS samplers estimate the mass matrix first from 25 warmup draws (Stan's schedule), which
+# cannot determine a dense matrix of 25 parameters or more: the other directions get widths of
+# ~0.01 instead of ~1, and every trajectory reaches max_tree_depth. blackjax can keep the matrix
+# close to the previous one while the draws are few (nuts.window_adaptation); numpyro cannot.
+DENSE_MAX = 25
 
 
 # options of the nested slice sampler (blackjax-nss); None: chosen from nlive and the dimension
@@ -127,12 +134,20 @@ def _check_options(options, name='blackjax-nuts'):
     return out
 
 
-def check_run(sampler, options):
-    """Standard sampler name and complete options; raises for unknown ones."""
+def check_run(sampler, options, ndim=None):
+    """Standard sampler name and complete options; raises for unknown ones. ``ndim``: the number
+    of free parameters, needed to choose ``dense_mass`` for ``numpyro-nuts`` (without it, an
+    option that was not given stays None)."""
     name = sampler_name(sampler)
     if name is None:
         raise ValueError(f'Unknown sampler {sampler!r} (available: {list(SAMPLERS)}).')
-    return name, _check_options(options, name)
+    opts = _check_options(options, name)
+    if 'dense_mass' in opts and opts['dense_mass'] is None:
+        if name != 'numpyro-nuts':
+            opts['dense_mass'] = True
+        elif ndim is not None:
+            opts['dense_mass'] = ndim < DENSE_MAX
+    return name, opts
 
 
 def run_sampler(model, sampler, checkpoint=None, extend=None, **options):
@@ -148,7 +163,9 @@ def run_sampler(model, sampler, checkpoint=None, extend=None, **options):
     **options
         ``nchains`` (4), ``nwarmup`` (1000), ``nsamples`` (1000 per chain),
         ``seed`` (0), ``target_accept`` (0.9), ``max_tree_depth`` (10),
-        ``dense_mass`` (True), ``chain_method`` (``'vectorized'``: all
+        ``dense_mass`` (None: a dense mass matrix, but a diagonal one for
+        ``numpyro-nuts`` from 25 free parameters on; True or False: always
+        that one), ``chain_method`` (``'vectorized'``: all
         chains in one vmapped computation; ``'sequential'``), ``init``
         (``'map'``, ``'prior'``, a dict ``{name: value}`` or an array of
         parameter values), ``nstart`` (8 optimiser starts), ``progress`` (True:
@@ -184,7 +201,7 @@ def run_sampler(model, sampler, checkpoint=None, extend=None, **options):
     """
     from ..results import JaxResults
     from .checkpoint import Checkpoint
-    name, opts = check_run(sampler, options)
+    name, opts = check_run(sampler, options, model.prior_set.ndim)
     ck = None
     if checkpoint is not None and opts['checkpoint_every'] is not None:
         ck = Checkpoint(checkpoint, name, opts)

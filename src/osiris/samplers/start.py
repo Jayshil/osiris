@@ -1,8 +1,9 @@
 """Starting points of the NUTS chains: the posterior maximum from several L-BFGS
-starts and the covariance of the Laplace approximation there (used to whiten
-the sampled coordinates).
+starts, refined in scaled coordinates, and the covariance of the Laplace
+approximation there (used to whiten the sampled coordinates).
 
-Ported from jstark ``jstark/fitting/jaxfit/samplers.py`` (commit 4b13bd2).
+Ported from jstark ``jstark/fitting/jaxfit/samplers.py`` (commit 4b13bd2); the refinement and
+the Hessian from gradients are osiris's.
 """
 import warnings
 
@@ -14,15 +15,15 @@ import jax.numpy as jnp
 __all__ = ['find_start', 'laplace_covariance']
 
 
-def find_start(logdens, prior_set, rng, nstart=8, maxiter=3000, vg=None, hess=None, extra=None):
+def find_start(logdens, prior_set, rng, nstart=8, maxiter=3000, vg=None, extra=None):
     """Maximum of ``logdens`` (unconstrained ``z``) from several L-BFGS starts.
 
-    Returns ``(z, cov, info)``: the best point, the covariance of the
-    Laplace approximation (None if the Hessian is not positive definite)
-    and a dict with the log density of every start before and after.
-    ``vg``, ``hess``: compiled value-and-gradient and Hessian of
-    ``-logdens`` (batched fits share them; default: compiled here).
-    ``extra``: more starting points (unconstrained ``z``), tried first.
+    The best end point is then refined (:func:`_refine`): L-BFGS in coordinates scaled by
+    the curvature, with a stricter tolerance. Returns ``(z, cov, info)``: the best point, the
+    covariance of the Laplace approximation (:func:`laplace_covariance`) and a dict with the
+    log density of every start before and after its first search, and at the refined maximum.
+    ``vg``: compiled value-and-gradient of ``-logdens`` (batched fits share it; default:
+    compiled here). ``extra``: more starting points (unconstrained ``z``), tried first.
     """
     from scipy.optimize import minimize
 
@@ -62,46 +63,111 @@ def find_start(logdens, prior_set, rng, nstart=8, maxiter=3000, vg=None, hess=No
         after.append(-float(r.fun))
         if best is None or r.fun < best.fun:
             best = r
-    z = np.asarray(best.x, float)
-    cov, pd = laplace_covariance(logdens, z, hess=hess)
+    z, v = _refine(fun, _gradient(vg), np.asarray(best.x, float), float(best.fun))
+    cov, pd = laplace_covariance(logdens, z, vg=vg)
     return z, cov, dict(logdensity_start=np.asarray(before), logdensity_end=np.asarray(after),
-                        logdensity_max=-float(best.fun), hessian_positive_definite=pd)
+                        logdensity_max=-v, hessian_positive_definite=pd)
 
 
-def laplace_covariance(logdens, z, max_sd=10., hess=None):
+def _gradient(vg):
+    """Gradient function of ``vg``: NaN where the value is not finite."""
+    def grad(z):
+        v, g = vg(jnp.asarray(z))
+        return np.asarray(g, float) if np.isfinite(float(v)) else np.full(np.shape(z), np.nan)
+    return grad
+
+
+def _gradient_difference(grad, z, i, h):
+    """Derivative of ``grad`` along coordinate ``i`` (step ``h``): central differences, or
+    one-sided next to a point where the density is not finite."""
+    e = np.zeros(z.size)
+    e[i] = h
+    up, down = grad(z + e), grad(z - e)
+    fu, fd = np.all(np.isfinite(up)), np.all(np.isfinite(down))
+    if fu and fd:
+        return (up - down) / (2. * h)
+    return (up - grad(z)) / h if fu else (grad(z) - down) / h
+
+
+def _scales(grad, z, max_sd=10., h=1e-6):
+    """``1 / sqrt(|curvature|)`` of every coordinate (at most ``max_sd``)."""
+    c = np.array([abs(_gradient_difference(grad, z, i, h)[i]) for i in range(z.size)])
+    return 1. / np.sqrt(np.maximum(np.where(np.isfinite(c), c, 1.), 1. / max_sd ** 2))
+
+
+def _refine(fun, grad, z, v, rounds=20, maxiter=1000, tol=1e-2):
+    """Minimum of ``fun`` (``-ln density`` and its gradient) from ``z``, where it is ``v``
+    (``grad``: the gradient alone, :func:`_gradient`).
+
+    The unconstrained coordinates of a large fit can differ by 1e5 in scale, which slows
+    L-BFGS down, and SciPy's default tolerance is relative: with a log density of 1e5 it stops
+    at gains of 3e-4 per iteration, far from the maximum. So every coordinate is scaled by its
+    curvature and the search repeated with a tolerance near the rounding error, until a round
+    gains less than ``tol`` in the log density. Never worse than ``z``. Returns ``(z, v)``.
+    """
+    from scipy.optimize import minimize
+    for _ in range(rounds):
+        s, c = _scales(grad, z), z
+
+        def scaled(u):
+            f, g = fun(c + s * u)
+            return f, s * g
+
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            r = minimize(scaled, np.zeros(z.size), jac=True, method='L-BFGS-B',
+                         options=dict(maxiter=maxiter, ftol=1e-15, gtol=1e-6))
+        gain = v - float(r.fun)
+        if gain > 0:
+            z, v = c + s * r.x, float(r.fun)
+        if not gain > tol:
+            break
+    return z, v
+
+
+def laplace_covariance(logdens, z, max_sd=10., vg=None):
     """Covariance of the Laplace approximation of ``logdens`` at ``z`` (unconstrained).
 
-    The eigenvalues of the Hessian of ``-logdens`` are replaced by their
-    absolute values and floored at ``1 / max_sd**2``, so the result is
-    always positive definite (flat or curved-the-wrong-way directions get a
-    width of at most ``max_sd``). Returns ``(cov, positive_definite)``.
-    ``hess``: compiled Hessian of ``-logdens`` (default: compiled here).
+    The Hessian of ``-logdens`` comes from differences of its gradient, with steps of 0.01
+    times the width of each coordinate (2 ndim gradients; for large fits much faster than the
+    compiled Hessian, and it needs no finite second derivatives). Its eigenvalues, in
+    coordinates scaled by the curvature, are replaced by their absolute values and floored so
+    that no direction is wider than ``max_sd``: the result is always positive definite. Returns
+    ``(cov, positive_definite)``. ``vg``: compiled value-and-gradient of ``-logdens``
+    (default: compiled here).
     """
-    if hess is None:
-        hess = jax.jit(jax.hessian(lambda q: -logdens(q)))
-    H = np.asarray(hess(jnp.asarray(z)), float)
+    if vg is None:
+        vg = jax.jit(jax.value_and_grad(lambda q: -logdens(q)))
+    grad = _gradient(vg)
+    z = np.asarray(z, float)
+    s = _scales(grad, z, max_sd)
+    H = np.array([_gradient_difference(grad, z, i, 1e-2 * s[i]) * s[i] * s for i in range(z.size)])
     if not np.all(np.isfinite(H)):
-        warnings.warn('The Hessian of the log density at the maximum is not finite: NUTS runs '
+        warnings.warn('The curvature of the log density at the maximum is not finite: NUTS runs '
                       'without the Laplace whitening (unit scales), which can need very long '
-                      'trajectories. Check the model for NaN second derivatives.')
+                      'trajectories. Check the model for NaN derivatives.')
         return np.eye(len(z)), False
-    H = 0.5 * (H + H.T)
-    w, V = np.linalg.eigh(H)
+    w, V = np.linalg.eigh(0.5 * (H + H.T))
     pd = bool(w.min() > 0)
-    w = np.maximum(np.abs(w), 1. / max_sd ** 2)
+    V = s[:, None] * V                             # directions in z, of length |V_k|
+    w = np.maximum(np.abs(w), np.sum(V ** 2, axis=0) / max_sd ** 2)
     cov = (V / w) @ V.T
     return 0.5 * (cov + cov.T), pd
 
 
-def _initial_positions(logdens, prior_set, opts, rng, lp=None, vg=None, hess=None):
+def _initial_positions(logdens, prior_set, opts, rng, lp=None, vg=None):
     """(nchains, ndim) starting points, the Laplace covariance (or None), its centre and a record.
-    ``lp``, ``vg``, ``hess``: compiled log density, value-and-gradient and Hessian (batched fits)."""
+    ``lp``, ``vg``: compiled log density, and value-and-gradient of its negative (batched fits)."""
     n = opts['nchains']
     lp = jax.jit(logdens) if lp is None else lp
     init = opts['init']
     info = {}
     if isinstance(init, str) and init == 'map':
-        zmap, cov, info = find_start(logdens, prior_set, rng, nstart=opts['nstart'], vg=vg, hess=hess)
+        zmap, cov, info = find_start(logdens, prior_set, rng, nstart=opts['nstart'], vg=vg)
+        if not info['hessian_positive_definite']:
+            warnings.warn('The starting point of the chains is not a maximum of the posterior (its '
+                          'curvature is not positive definite), so NUTS can be slow. Try more '
+                          'optimiser starts (nstart), or give a good point (init={name: value}).')
         out = []
         L = np.linalg.cholesky(cov)
         for _ in range(n):

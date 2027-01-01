@@ -171,6 +171,7 @@ class fit(MapFit):
                 res = self._extension(full['nsamples'])
                 self._write_inputs(fingerprint)
                 return res
+            _, full = check_run(name, options, self.model.prior_set.ndim)
             res = self._existing_results(full)      # its errors before the record is rewritten
             self._write_inputs(fingerprint)
         return res
@@ -295,13 +296,13 @@ class fit(MapFit):
             return res
         state = load_state(folder, self.sampler, res.ndraws)
         full = dict(state['options'], **given)
-        changed = changed_options(state, check_run(self.sampler, full)[1])
+        changed = changed_options(state, check_run(self.sampler, full, self.model.prior_set.ndim)[1])
         if changed:
             raise ValueError(f'extend=True continues the run in {folder} with its own options: '
                              + ', '.join(f'{k} was {state["options"][k]!r}' for k in changed)
                              + '. Leave them out, or fit again in another out_folder.')
         self.options = full
-        ck = Checkpoint(folder, self.sampler, check_run(self.sampler, full)[1])
+        ck = Checkpoint(folder, self.sampler, check_run(self.sampler, full, self.model.prior_set.ndim)[1])
         if ck.exists():
             ck.check(discard=f'delete {ck.path} (the finished draws stay)')
         if talk:

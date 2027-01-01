@@ -663,7 +663,8 @@ class load:
             NUTS (``blackjax-nuts``, ``numpyro-nuts``): ``nchains`` (4),
             ``nwarmup`` (1000), ``nsamples`` (1000 per chain), ``seed`` (0),
             ``target_accept`` (0.9), ``max_tree_depth`` (10), ``dense_mass``
-            (True), ``chain_method`` (``'vectorized'``, ``'sequential'``),
+            (None: dense, but diagonal for ``numpyro-nuts`` from 25 free parameters
+            on; True or False: your choice), ``chain_method`` (``'vectorized'``, ``'sequential'``),
             ``init`` (``'map'``, ``'prior'`` or ``{name: value}``), ``nstart`` (8),
             ``progress`` (True), ``checkpoint_every`` (600 s; None: off).
             ``blackjax-nss``: ``nlive`` (500; juliet's ``n_live_points`` works),

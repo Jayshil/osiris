@@ -136,20 +136,35 @@ def _sample_chunks(run_chunk, state, ndraw, opts, ck, save, resume, label, per=1
     return progress[0], out, ts + time.time() - t
 
 
+def window_adaptation(logdens, opts, ndim, **kwargs):
+    """blackjax's warmup (step size and mass matrix) for whitened coordinates.
+
+    The mass matrix is re-estimated from windows of 25, 50, 100, ... draws. Each estimate is
+    averaged with the previous matrix (at first the unit matrix, right for whitened coordinates),
+    which counts as ``ndim`` draws (blackjax's ``imm_shrinkage_to_previous``). Without this,
+    a window with fewer draws than parameters leaves widths of ~0.01 in the directions it cannot
+    determine, and every trajectory reaches ``max_tree_depth``. The matrix only sets how NUTS
+    moves: it is fixed after the warmup, and the posterior does not depend on it.
+    """
+    import blackjax
+    return blackjax.window_adaptation(blackjax.nuts, logdens,
+                                      is_mass_matrix_diagonal=not opts['dense_mass'],
+                                      imm_shrinkage_to_previous=float(ndim),
+                                      target_acceptance_rate=float(opts['target_accept']),
+                                      max_num_doublings=opts['max_tree_depth'], **kwargs)
+
+
 def _blackjax_nuts(logdens, z0, imm, opts, key, ck=None, resume=None, save=None, first=0):
     """``first``: number of the first draw (the draws an extended run has already), so that
     its new draws get the random keys they would have in one longer run."""
     import blackjax
-    depth, dense = opts['max_tree_depth'], bool(opts['dense_mass'])
+    depth = opts['max_tree_depth']
     nwarm, ndraw = opts['nwarmup'], opts['nsamples']
     imm0 = None if imm is None else jnp.asarray(imm)
     nch = len(z0)
 
     def warm(key, z):
-        wa = blackjax.window_adaptation(blackjax.nuts, logdens, is_mass_matrix_diagonal=not dense,
-                                        initial_inverse_mass_matrix=imm0,
-                                        target_acceptance_rate=float(opts['target_accept']),
-                                        max_num_doublings=depth)
+        wa = window_adaptation(logdens, opts, z.size, initial_inverse_mass_matrix=imm0)
         (state, params), _ = wa.run(key, z, num_steps=nwarm)
         return state, params['step_size'], params['inverse_mass_matrix']
 

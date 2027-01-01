@@ -40,7 +40,7 @@ docs = [
 test = [
     "pytest",
     "corner",
-    "juliet",
+    "juliet>=2.2.11",    # osiris follows its GP kernels, quantiles and bins (corrected in 2.2.11)
     "batman-package",
     "catwoman>=1.1.0",   # earlier versions are biased (juliet's warning, Holmberg+2026)
     "radvel",

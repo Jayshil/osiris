@@ -25,8 +25,8 @@ integrals), eclipse maps, and dense (george) GPs. Small RV fits gain little.
 
 - **Compilation.** The first likelihood call of a model is compiled (seconds to
   a minute for maps); later calls are fast. A reloaded fit compiles again.
-- **Starting points.** L-BFGS from `nstart` (8) starts, then the Laplace
-  approximation; `nstart=2` is enough for well-behaved fits.
+- **Starting points.** L-BFGS from `nstart` (8) starts, a refinement of the best one,
+  then the Laplace approximation from differences of the gradient; `nstart=2` is enough for well-behaved fits.
 - **Warmup.** NUTS adapts its step size and mass matrix during `nwarmup`.
   Thanks to the whitening, 500 warmup steps are usually enough.
 - **Cost per step.** Grows with the number of points times supersampling, and

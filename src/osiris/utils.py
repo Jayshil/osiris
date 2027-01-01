@@ -450,9 +450,10 @@ def get_quantiles(dist, alpha=0.68):
     """Median and the bounds of the ``alpha`` credible interval around it, from order
     statistics: ``(median, upper, lower)``.
 
-    Ported from ``juliet.utils.get_quantiles`` (juliet 2.2.10, MIT licence, copyright
+    Ported from ``juliet.utils.get_quantiles`` (juliet 2.2.11, MIT licence, copyright
     Nestor Espinoza), so that ``posteriors.txt`` and ``evaluate(return_err=True)``
-    give juliet's numbers for the same draws. Needs a few draws more than
+    give juliet's numbers for the same draws (juliet before 2.2.11: one place too high in
+    the ordered draws when their number is even). Needs a few draws more than
     ``1 / (1 - alpha)`` (IndexError otherwise).
     """
     dist = np.asarray(dist)
@@ -460,7 +461,7 @@ def get_quantiles(dist, alpha=0.68):
     n = len(dist)
     side = int(n * (alpha / 2.) + 1)
     if n % 2 == 0:
-        up = int(n / 2.) + 1
+        up = int(n / 2.)
         down = up - 1
         return (ordered[up] + ordered[down]) / 2., ordered[up + side], ordered[down - side]
     mid = int(n / 2.)
@@ -475,7 +476,7 @@ def quantile_band(samples, alpha=0.68):
     n = s.shape[0]
     side = int(n * (alpha / 2.) + 1)
     if n % 2 == 0:
-        up = int(n / 2.) + 1
+        up = int(n / 2.)
         down = up - 1
         return 0.5 * (o[up] + o[down]), o[up + side], o[down - side]
     mid = int(n / 2.)
@@ -496,7 +497,7 @@ def get_phases(t, P, t0, phmin=0.5):
 
 def bin_data(x, y, n_bin, yerr=None, method='median'):
     """Bins of ``n_bin`` consecutive points: ``(x, y, error)`` (juliet's ``utils.bin_data``,
-    which uses the first ``n_bin - 1`` points of each bin). Without ``yerr`` the error is the
+    2.2.11; older versions left out the last point of each bin). Without ``yerr`` the error is the
     standard deviation over sqrt(n); with it, sqrt(sum yerr^2) / n. ``n_bin`` below 2 is
     taken as 2 (juliet fails with 0 and averages nothing with 1); no points give empty
     arrays."""
@@ -509,7 +510,7 @@ def bin_data(x, y, n_bin, yerr=None, method='median'):
     avg = np.median if method == 'median' else np.mean
     xb, yb, eb = [], [], []
     for i in range(0, len(x), n_bin):
-        s = slice(i, i + n_bin - 1)
+        s = slice(i, i + n_bin)
         xb.append(avg(x[s]))
         yb.append(avg(y[s]))
         if yerr is None:

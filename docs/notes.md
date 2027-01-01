@@ -1425,8 +1425,8 @@ again adds nothing).
 ### 3.22 Speed of `blackjax-nss` on large fits, and the NUTS start (2026-12-31)
 
 **Status: the four changes for NSS are implemented (approved by the user, 2026-12-31) and
-checked on a CPU and timed on a GPU; no fit has been run with them yet. The NUTS start is not
-changed.** Numbers are marked *measured* or *estimated*.
+checked on a CPU and timed on a GPU; no fit has been run with them yet. The NUTS start is fixed
+in 3.23.** Numbers are marked *measured* or *estimated*.
 
 **What happened.** Four fits of LTT 9779 b (the `ltt9779b` project, `nlive=2000`, other options
 at their defaults) ran on a V100 (32 GB) for about 21 h. No errors, finite likelihoods, `ln Z`
@@ -1511,8 +1511,7 @@ grows roughly as ndim^2 x points x nlive; scaled to `p4_2` it is over a month on
   `test_rv_linear_and_gp_kernels_against_juliet` (`CeleriteDoubleSHOKernel`, `SEKernel`,
   `ExpSineSquaredSEKernel`), `test_lc_evaluate_against_juliet`, `test_rv_evaluate_against_juliet`,
   `test_rv_gp_and_linear_evaluate_against_juliet`. The environment has juliet 2.2.11 since
-  2026-12-27 (osiris follows 2.2.10), whose double SHO uses another `omega2`; the other causes are
-  not looked into yet.
+  2026-12-27, which corrected errors that osiris had copied from 2.2.10: fixed in 3.23.
 - Log-likelihoods of `p4_2`, `p4_3` (GPs forced into one loop) and `p1_5` at prior draws, old
   against new: equal to 2e-15, 2e-15 and 0 (relative).
 
@@ -1571,3 +1570,111 @@ not positive definite (370 s on the CPU).
   the warmup: convergence is not checked. Not tried on the random starts.
 - `find_start` also serves `fit_many` and the eclipse-map basis (`mapfit.py`).
 - Needed for `ln Z` too, as the NUTS + importance sampling check above depends on it.
+
+### 3.23 juliet 2.2.11, and the NUTS start fixed (2027-01-01)
+
+Both approved by the user on 2027-01-01.
+
+**juliet 2.2.11.** The nine failing juliet comparisons of 3.22 came from juliet's corrections, not
+from osiris's transit, RV or phase-curve models. osiris now follows 2.2.11 (`pyproject.toml`: the
+test extra needs `juliet>=2.2.11`):
+
+- `CeleriteDoubleSHOKernel` (celerite2's `RotationTerm`): `omega2` uses `Q2`. With `Q1` the second
+  oscillation was not at `period / 2` (0.633 `period` for Q0 = dQ = 0.1, 0.529 for Q0 = 1, dQ = 5,
+  0.504 for Q0 = dQ = 3). celerite2's docstring has `Q1` in that formula, its code `Q2`; that is
+  probably where juliet's error came from. `CeleriteTwoSHOKernel` (two independent SHOs) was right.
+- `SEKernel`, `M32Kernel`: the variance is no longer multiplied by the number of regressors.
+- `ExpSineSquaredSEKernel`: `Gamma` instead of `log(Gamma)`: priors on `Gamma` change meaning.
+- `get_quantiles`, `quantile_band`: one place too high in the ordered draws for an even number of
+  them (the `evaluate` failures). `bin_data`: the last point of every bin was left out.
+
+Fits with the Matern, exponential, SHO, quasi-periodic (celerite) or two-SHO kernels, or without a
+GP, keep their likelihoods. All nine comparisons pass.
+
+**NUTS start** (`samplers/start.py`). The searches from the `nstart` starts are as before. The best
+end point is then refined (`_refine`): every coordinate scaled by its curvature, L-BFGS with
+`ftol=1e-15`, repeated until a round gains less than 0.01. The Hessian of the Laplace approximation
+comes from differences of the gradient (`jax.hessian` is no longer used), and its eigenvalues are
+taken in the scaled coordinates. `init='map'` warns when it is not positive definite. blackjax and
+numpyro are unchanged. Used by both NUTS samplers, `fit_many`, and (without the warning) the
+eclipse-map functions: the draws of a seed differ from those of earlier versions.
+
+Tried on `p4_2` (101 parameters; a gradient takes ~10 ms on this CPU):
+
+- from the prior centre alone: 122327.735 in 8 s; from the end points of the present search, seven
+  of eight reach the same 122327.735 (6-43 s each; the eighth ran out of time at 103652). Starting
+  from four raw prior draws, plain and scaled rounds in turn also end there, to 0.002 (40-64 s).
+  So no second maximum was seen.
+- scaled rounds straight from a far prior draw do not work (the curvature there says little), nor
+  does whitening with the full Hessian away from the maximum: hence plain L-BFGS first.
+- the Hessian from gradients agrees with the exact one to 0.002 (scaled to unit diagonal).
+- test density with widths 1e-5 to 1 and a constant of 1.2e5: the old code stops 34 below the
+  maximum, 8 standard deviations away; the new one is within 1e-3 standard deviations.
+
+Checks: the whole suite passes, slow tests included (274 tests, among them the nine juliet
+comparisons of 3.22); the new warning appears in none of its fits. On `p4_2` through `data.fit`,
+the start (8 searches, refinement, Hessian, compilation) takes 267 s with other jobs running and
+gives 122327.735 with a positive definite Hessian.
+
+**The dense mass matrix made NUTS slow on `p4_2` (found and fixed).** The first complete run
+was stopped after 417 warmup steps (3 h): ~6 s per step up to step 100, ~31 s from there on. blackjax
+re-estimates the mass matrix first from 25 draws. With `dense_mass=True` (osiris's default) and 101
+parameters that matrix has rank 24; the other directions keep only blackjax's small regularisation,
+a width of 0.013 where the whitened posterior has ~1, so the steps are tiny and the trees reach
+`max_tree_depth` (1023 leapfrog steps). Reproduced from the same 25 draws per chain (4 chains, CPU,
+30 steps or fewer, step size still adapting; *measured*):
+
+| mass matrix | directions narrower than 0.05 | leapfrog steps | time per step |
+| --- | --- | --- | --- |
+| dense, as now | 77-78 of 101 | 1023 nearly always | ~25 s |
+| diagonal (`dense_mass=False`) | 0 | 31-511 | ~10 s |
+| dense, `imm_shrinkage_to_previous=ndim` (blackjax option) | 0 | 31-511 | ~5 s |
+| none (unit, 100 steps) | - | mostly 15-127 | ~4 s |
+
+Smaller, separate effect: the
+posterior of many jitters is flat towards small values with a cliff at large ones, so no single
+width fits them (curvature up to ~340 times that at the maximum at the chain starts).
+
+*Fix* (approved by the user, 2027-01-01; only options that osiris passes, blackjax and numpyro are
+unchanged):
+
+- `blackjax-nuts` and `fit_many`: one shared warmup (`samplers/nuts.py` `window_adaptation`) with
+  `imm_shrinkage_to_previous = ndim`, dense or diagonal. In blackjax since 1.7.0 at the latest, the
+  oldest version osiris allows.
+- `numpyro-nuts`: no such option, so a diagonal matrix from `DENSE_MAX = 25` free parameters on.
+- `dense_mass` is now None by default: dense, except for that numpyro case. True or False is always
+  respected. An unfinished `numpyro-nuts` run of 25 or more parameters started before needs
+  `dense_mass=True` to continue.
+
+Known widths (60 correlated Gaussian parameters, widths 0.5 to 3, 4 x 2000 draws; *measured*). The
+widths are right every time, as the matrix only sets how NUTS moves; with 150 warmup steps the old
+dense matrix is never determined:
+
+| | nwarmup | time | leapfrog steps per draw | width / true (mean, min, max) |
+| --- | --- | --- | --- | --- |
+| blackjax dense, old | 1000 | 3.7 s | 15 | 0.998, 0.975, 1.027 |
+| blackjax dense, new | 1000 | 1.7 s | 15 | 1.000, 0.971, 1.028 |
+| numpyro dense, old | 1000 | 4.4 s | 15 | 1.003, 0.978, 1.024 |
+| numpyro diagonal, new | 1000 | 1.2 s | 27 | 1.000, 0.984, 1.020 |
+| blackjax dense, old | 150 | 25.9 s | 1023 | 0.999, 0.974, 1.017 |
+| blackjax dense, new | 150 | 1.8 s | 27 | 1.000, 0.978, 1.020 |
+| numpyro dense, old | 150 | 31.0 s | 1023 | 1.000, 0.981, 1.021 |
+| numpyro diagonal, new | 150 | 1.0 s | 28 | 0.999, 0.979, 1.023 |
+
+Checks: the whole suite passes again, slow tests included (278 tests). `p4_2` with the new code stays
+at ~5.5 s per warmup step after step 100 (31 s before the fix).
+
+**Complete `p4_2` NUTS run** (2027-01-01, `blackjax-nuts`, default options, 4 x (1000 + 1000), CPU of
+this Mac at low priority; *measured*): 2 h 57 min (start and warmup 1 h 49 min, draws 1 h 07 min, 3.9 s
+each), 126 leapfrog steps per draw (at most 511), 0 divergences.
+
+- 69 parameters that are not jitters: R-hat at most 1.005, ESS at least 1567 (bulk) and 1149 (tail).
+- Three of the 32 jitters mix poorly: `sigma_w_CH22107` (R-hat 1.043, ESS 76 bulk, 33 tail),
+  `sigma_w_CH102` (1.015, 299, 202), `sigma_w_CH22102` (1.002, 1007, 354). Their posteriors have a peak
+  at 120-140 ppm and a flat tail down to the prior limit of 0.1 ppm that the chains rarely visit
+  (0.4 to 21% of the draws of a chain). The planet parameters do not care: between draws with and
+  without one of the three in its tail (below 30 ppm) their means differ by at most 0.05 sd.
+- **`ln Z` by importance sampling fails here**: two seeds give 121892.7 and 121896.5 with an effective
+  sample size of 1-2 of 40000 and Pareto k of 9 and 17 (reliable: below 0.7). The proposal does not
+  fit 32 such jitters. So the check of NSS planned in 3.22 needs another method (`blackjax-smc`,
+  a better proposal, or NSS runs with more slice moves).

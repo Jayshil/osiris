@@ -37,6 +37,7 @@ import jax
 import jax.numpy as jnp
 
 from .samplers import check_run, _initial_positions, laplace_covariance
+from .samplers.nuts import window_adaptation
 from .samplers.nuts import _stage
 
 __all__ = ['structure', 'group_models', 'stack_data', 'default_batch', 'run_batch', 'GPU_BATCH']
@@ -232,7 +233,7 @@ def _run_group(models, name, opts, batch=None, seeds=None, done=None):
     ps0 = tpl.prior_set
     data, rv_data, hyper, fixed = stack_data(models)
     nb, nch = len(models), opts['nchains']
-    depth, dense = opts['max_tree_depth'], bool(opts['dense_mass'])
+    depth = opts['max_tree_depth']
     bv = default_batch(nb) if batch is None else max(1, min(int(batch), nb))
     results = [None] * nb
 
@@ -248,7 +249,6 @@ def _run_group(models, name, opts, batch=None, seeds=None, done=None):
 
     lpj = jax.jit(logd)
     vgj = jax.jit(jax.value_and_grad(lambda z, a: -logd(z, a)))
-    hsj = jax.jit(jax.hessian(lambda z, a: -logd(z, a)))
     if opts['progress']:
         print(f'{name}: {nb} fits batched, {bv} per call; posterior maxima ({opts["nstart"]} '
               'starts each)', flush=True)
@@ -260,11 +260,11 @@ def _run_group(models, name, opts, batch=None, seeds=None, done=None):
         ld = (lambda q: logd(q, a))
         z0, cov, centre, start = _initial_positions(
             ld, models[b].prior_set, opts, rng, lp=lambda q: lpj(q, a),
-            vg=lambda q: vgj(q, a), hess=lambda q: hsj(q, a))
+            vg=lambda q: vgj(q, a))
         if cov is None:
             best = z0[int(np.argmax([float(lpj(jnp.asarray(q), a)) for q in z0]))]
             cov, start['hessian_positive_definite'] = laplace_covariance(
-                ld, best, hess=lambda q: hsj(q, a))
+                ld, best, vg=lambda q: vgj(q, a))
             centre = best
         L = np.linalg.cholesky(cov)
         return np.linalg.solve(L, (z0 - centre).T).T, L, centre, start
@@ -274,10 +274,7 @@ def _run_group(models, name, opts, batch=None, seeds=None, done=None):
         return logd(c + L @ u, a)
 
     def warm(key, u, wa):
-        ad = blackjax.window_adaptation(blackjax.nuts, lambda q: target(q, wa),
-                                        is_mass_matrix_diagonal=not dense,
-                                        target_acceptance_rate=float(opts['target_accept']),
-                                        max_num_doublings=depth)
+        ad = window_adaptation(lambda q: target(q, wa), opts, u.size)
         (state, params), _ = ad.run(key, u, num_steps=opts['nwarmup'])
         return state, params['step_size'], params['inverse_mass_matrix']
 

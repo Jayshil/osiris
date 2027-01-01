@@ -18,8 +18,8 @@ CeleriteMaternExpKernel    sigma, timescale ``RealTerm(sigma, timescale) x
                            rho              Matern32Term(1, rho)``
 CeleriteSHOKernel          S0, Q, omega0    SHO (``sigma^2 = S0 omega0 Q``)
 CeleriteQPKernel           B, L, Prot, C    juliet's ``RotationTerm``
-CeleriteDoubleSHOKernel    sigma, Q0,       two SHOs (juliet's formulas, its
-                           period, f, dQ    ``omega2`` included)
+CeleriteDoubleSHOKernel    sigma, Q0,       celerite2's ``RotationTerm``: two SHOs,
+                           period, f, dQ    at ``period`` and ``period / 2``
 CeleriteMaternSHOKernel    sigma, rho, S0,  Matern + SHO
                            Q, omega0
 CeleriteSHORhoKernel       S0, Q, rho       SHO with ``omega0 = 2 pi / rho`` (rho: the
@@ -27,16 +27,19 @@ CeleriteSHORhoKernel       S0, Q, rho       SHO with ``omega0 = 2 pi / rho`` (rh
 CeleriteTwoSHOKernel       S01, Q1, rho1,   two independent SHOs; the draws are
                            S02, Q2, rho2    relabelled so that ``rho1 < rho2`` (term
                                             1 is the shorter period; JAX only)
-SEKernel                   sigma, alpha<i>  ``n (1e-6 sigma)^2 exp(-sum alpha_i
-                                            dx_i^2 / 2)`` (george, dense; n =
-                                            number of regressors: george's
-                                            constant kernel in n dimensions)
+SEKernel                   sigma, alpha<i>  ``(1e-6 sigma)^2 exp(-sum alpha_i
+                                            dx_i^2 / 2)`` (george, dense)
 M32Kernel                  sigma, malpha<i> george Matern-3/2 (dense)
 ExpSineSquaredSEKernel     sigma, alpha,    ``(1e-6 sigma)^2 exp(-alpha dx^2 / 2)
-                           Gamma, Prot      exp(-log(Gamma) sin^2(pi dx / Prot))``
-                                            (juliet writes ``log Gamma`` into
-                                            george's linear ``gamma``)
+                           Gamma, Prot      exp(-Gamma sin^2(pi dx / Prot))``
 =========================  ===============  ======================================
+
+These are the formulas of juliet 2.2.11. Older versions of juliet, and of osiris until
+2027-01-01, had three errors: the second SHO of ``CeleriteDoubleSHOKernel`` used the quality
+factor of the first one in ``omega2`` (so its period was longer than ``period / 2``, most of all
+for small ``Q0``), the variance of ``SEKernel`` and ``M32Kernel`` was multiplied by the number
+of regressors, and ``ExpSineSquaredSEKernel`` used ``log(Gamma)`` instead of ``Gamma``
+(``Gamma`` is now the logarithm of what those fits call ``Gamma``).
 
 The two JAX-only kernels are not juliet's: juliet cannot fit them
 (no juliet comparison). Two SHO terms are interchangeable (the kernel is the same with
@@ -171,7 +174,7 @@ def build_kernel(name, p, sigma_factor=1e-6):
         w1 = 4. * jnp.pi * Q1 / (P * jnp.sqrt(4. * Q1 ** 2 - 1.))
         S1 = sigma ** 2 / ((1. + f) * w1 * Q1)
         Q2 = 0.5 + Q0
-        w2 = 8. * jnp.pi * Q1 / (P * jnp.sqrt(4. * Q1 ** 2 - 1.))     # juliet uses Q1 here
+        w2 = 8. * jnp.pi * Q2 / (P * jnp.sqrt(4. * Q2 ** 2 - 1.))      # this mode's own Q: period P / 2
         S2 = f * sigma ** 2 / ((1. + f) * w2 * Q2)
         return _sho(S1, Q1, w1) + _sho(S2, Q2, w2)
     if name == 'CeleriteMaternSHOKernel':
@@ -183,14 +186,11 @@ def build_kernel(name, p, sigma_factor=1e-6):
                 + _sho(p['S02'], p['Q2'], 2. * jnp.pi / p['rho2']))
     amp = (sigma_factor * p['sigma']) ** 2
     if name in ('SEKernel', 'M32Kernel'):
-        # george's ConstantKernel in n dimensions is n exp(log_constant): juliet's amplitude is
-        # n (1e-6 sigma)^2 for n regressors
-        n = sum(1 for k in p if k.startswith('alpha') or k.startswith('malpha'))
         base = kernels.ExpSquared(scale=1.) if name == 'SEKernel' else kernels.Matern32(scale=1.)
-        return n * amp * base
+        return amp * base
     if name == 'ExpSineSquaredSEKernel':
         return amp * kernels.ExpSquared(scale=1. / jnp.sqrt(p['alpha'])) * \
-            kernels.ExpSineSquared(scale=p['Prot'], gamma=jnp.log(p['Gamma']))
+            kernels.ExpSineSquared(scale=p['Prot'], gamma=p['Gamma'])
     raise ValueError(f'Unknown GP kernel {name!r}.')
 
 

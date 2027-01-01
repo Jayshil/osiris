@@ -4,6 +4,8 @@ osiris reads juliet's inputs and gives juliet's outputs: the same parameter
 names, prior distributions and file formats, `load` and `fit` with juliet's
 arguments, `results.posteriors`, `results.lc.evaluate` / `results.rv.evaluate`
 with juliet's arguments, and a `posteriors.txt` laid out as `posteriors.dat`.
+osiris follows juliet 2.2.11, which corrected three GP kernels, the quantiles of an even number
+of draws and the binning of the plots; earlier juliet versions differ there ({doc}`user_guide/04_gps`).
 Its models agree with juliet's to 0.1 ppm for transits with quadratic limb
 darkening (the test suite compares them at prior draws).
 

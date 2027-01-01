@@ -8,8 +8,8 @@ does an RV model need a linear trend?
 
 | sampler | what | options (defaults) |
 | --- | --- | --- |
-| `'blackjax-nuts'` | No-U-Turn sampler (blackjax) | `nchains` (4), `nwarmup` (1000), `nsamples` (1000 per chain), `seed` (0), `target_accept` (0.9), `max_tree_depth` (10), `dense_mass` (True), `chain_method` (`'vectorized'` or `'sequential'`), `init` (`'map'`, `'prior'`, `{name: value}` or an array of values, one row per chain), `nstart` (8), `progress`, `checkpoint_every` (600 s) |
-| `'numpyro-nuts'` | the same with numpyro | the same |
+| `'blackjax-nuts'` | No-U-Turn sampler (blackjax) | `nchains` (4), `nwarmup` (1000), `nsamples` (1000 per chain), `seed` (0), `target_accept` (0.9), `max_tree_depth` (10), `dense_mass` (None: a dense mass matrix), `chain_method` (`'vectorized'` or `'sequential'`), `init` (`'map'`, `'prior'`, `{name: value}` or an array of values, one row per chain), `nstart` (8), `progress`, `checkpoint_every` (600 s) |
+| `'numpyro-nuts'` | the same with numpyro | the same, but `dense_mass=None` is a diagonal mass matrix from 25 free parameters on |
 | `'blackjax-nss'` | nested slice sampling (blackjax): posterior and `ln Z` | `nlive` (500; juliet's `n_live_points` works), `num_delete`, `num_inner_steps`, `dlogz` (0.01), `max_steps`, `nsamples`, `seed`, `progress`, `checkpoint_every` |
 | `'blackjax-smc'` | adaptive tempered sequential Monte Carlo (blackjax): posterior and `ln Z` | `nparticles` (4000), `ngroups` (4), `target_ess` (0.9), `inner_kernel` (`'nuts'` or `'hmc'`), `num_mcmc_steps` (10), `max_tree_depth` (6), `num_integration_steps` (10, HMC), `target_accept` (0.65), `max_steps` (1000), `nsamples`, `seed`, `progress`, `checkpoint_every` |
 
@@ -43,10 +43,16 @@ all chains. `progress=False` turns all of it off.
 ## The samplers in more detail
 
 **NUTS** starts at the posterior maximum (L-BFGS from the prior centre and
-`nstart - 1` prior draws) and samples in coordinates whitened by the Laplace
-approximation there; this makes it fast and robust on correlated transit
-parameters. It does not jump between separated modes: start it in each and
+`nstart - 1` prior draws; the best end point is refined in scaled coordinates)
+and samples in coordinates whitened by the Laplace approximation there; this makes it fast and robust on correlated transit
+parameters. The mass matrix is estimated from the warmup draws: dense (widths and correlations) or
+diagonal (widths only), `dense_mass=True` or `False` if you want to choose. It sets how fast
+NUTS moves, not the posterior. For fits with many parameters prefer `'blackjax-nuts'`: there
+the dense matrix stays close to the previous estimate while the draws are few, which numpyro
+does not offer. It does not jump between separated modes: start it in each and
 compare their evidence, or narrow the priors with independent information.
+A warning that the starting point is not a maximum of the posterior means that the
+optimiser failed: try a larger `nstart` or give a good point (`init={name: value}`).
 Check `results.report()`: R-hat near 1, enough effective samples, no (or few)
 divergences. If only the effective sample size is low, `extend=True` continues the
 finished run ({ref}`more-draws`).

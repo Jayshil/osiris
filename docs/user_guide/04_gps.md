@@ -26,7 +26,7 @@ dataset = osiris.load(priors=priors, t_lc=..., y_lc=..., yerr_lc=...,
 | `S0`, `Q`, `rho` | SHO with `omega0 = 2 pi / rho` | osiris only |
 | `S01`, `Q1`, `rho1`, `S02`, `Q2`, `rho2` | two SHOs | osiris only; draws relabelled so that `rho1 < rho2` |
 | `B`, `C`, `L`, `Prot` | quasi-periodic (celerite) | |
-| `sigma`, `Q0`, `period`, `f`, `dQ` | double SHO (celerite rotation) | |
+| `sigma`, `Q0`, `period`, `f`, `dQ` | double SHO (celerite2's `RotationTerm`) | oscillations at `period` and `period / 2` |
 | `sigma`, `rho`, `S0`, `Q`, `omega0` | Matern + SHO | |
 | `sigma`, `alpha0`, `alpha1`, ... | squared exponential (george, any number of regressors) | dense, exact |
 | `sigma`, `malpha0`, ... | Matern-3/2 (george) | dense, exact |
@@ -35,6 +35,17 @@ dataset = osiris.load(priors=priors, t_lc=..., y_lc=..., yerr_lc=...,
 Amplitudes: celerite kernels in relative flux for light curves; george kernels
 (`sigma`) in ppm for light curves; both in the units of the RVs for RV
 instruments (as in juliet).
+
+The kernels follow juliet 2.2.11. Older versions of juliet and osiris differ in three of them:
+
+- double SHO: the second oscillation was not at `period / 2` but at a longer period (0.53
+  `period` for `Q0 = 1`, `dQ = 5`; 0.63 `period` for `Q0 = dQ = 0.1`);
+- squared exponential and Matern-3/2 of george with n regressors: the variance was multiplied
+  by n, so `sigma` was smaller by sqrt(n);
+- quasi-periodic of george: the kernel used `log(Gamma)`. `Gamma` is now the factor in
+  `exp(-Gamma sin²(π Δt / Prot))`; give it the logarithm of an old value, and adapt the prior.
+
+Repeat older fits with these kernels before you compare them with new ones.
 
 The celerite kernels need one sorted regressor and cost O(N): osiris sorts each
 instrument by its GP regressor. george kernels take several regressors

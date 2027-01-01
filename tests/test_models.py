@@ -734,6 +734,47 @@ def test_sho_rho_and_two_sho_kernels():
     assert np.array_equal(G.relabel('CeleriteSHOKernel', names, free, fixed, x), x)
 
 
+@pytest.mark.parametrize('Q0, dQ', [(0.1, 0.1), (1., 5.), (10., 10.)])
+def test_double_sho_periods(Q0, dQ):
+    """celerite2's RotationTerm: damped oscillations at exactly the period and half of it,
+    with variances in the ratio 1 : f."""
+    from osiris.models import gp as G
+    sigma, P, f = 2., 3.45, 0.5
+    tau = np.linspace(0., 10., 400)
+    k = G.build_kernel('CeleriteDoubleSHOKernel', dict(sigma=sigma, Q0=Q0, period=P, f=f, dQ=dQ))
+    got = np.asarray(k(jnp.zeros(1), jnp.asarray(tau)))[0]
+    ref = 0.
+    for var, Q, per in [(sigma ** 2 / (1. + f), 0.5 + Q0 + dQ, P), (f * sigma ** 2 / (1. + f), 0.5 + Q0, P / 2.)]:
+        eta = np.sqrt(4. * Q ** 2 - 1.)          # oscillation at w = eta w0 / (2 Q), damping w / eta
+        w = 2. * np.pi / per
+        ref = ref + var * np.exp(-w * tau / eta) * (np.cos(w * tau) + np.sin(w * tau) / eta)
+    assert np.allclose(got, ref, rtol=0., atol=1e-10)
+
+
+def test_george_kernels_amplitude_and_gamma():
+    """Variance sigma^2 for any number of regressors, and a linear Gamma (juliet >= 2.2.11)."""
+    from osiris.models import gp as G
+    x = jnp.zeros((1, 3))
+    for name, v in [('SEKernel', 'alpha'), ('M32Kernel', 'malpha')]:
+        k = G.build_kernel(name, dict(sigma=5., **{f'{v}{i}': 1. for i in range(3)}), sigma_factor=1.)
+        assert abs(float(k(x, x)[0, 0]) - 25.) < 1e-12
+    k = G.build_kernel('ExpSineSquaredSEKernel', dict(sigma=5., alpha=1e-12, Gamma=0.7, Prot=2.), sigma_factor=1.)
+    assert abs(float(k(jnp.zeros(1), jnp.ones(1))[0, 0]) - 25. * np.exp(-0.7)) < 1e-9
+
+
+def test_quantiles_and_bins_use_every_point():
+    """The median is numpy's, its bounds are symmetric, and bins leave no point out."""
+    from osiris.utils import bin_data, get_quantiles, quantile_band
+    for n in (20, 21, 1000):
+        x = np.random.default_rng(n).permutation(np.arange(n, dtype=float))
+        med, up, down = get_quantiles(x)
+        assert med == np.median(x) and up - med == med - down
+        assert np.array_equal(np.ravel(quantile_band(x[:, None])), [med, up, down])
+    x = np.arange(10.)
+    xb, yb, eb = bin_data(x, x ** 2, 4, yerr=np.ones(10), method='mean')
+    assert np.allclose(xb, [1.5, 5.5, 8.5]) and np.allclose(yb, [3.5, 31.5, 72.5])
+    assert np.allclose(eb, [0.5, 0.5, 1. / np.sqrt(2.)])
+
 
 TWO_SHO = {'GP_S01_V1': ('loguniform', [1e-13, 1e-6]), 'GP_Q1_V1': ('fixed', 1 / np.sqrt(2)),
            'GP_rho1_V1': ('loguniform', [0.002, 0.5]), 'GP_S02_V1': ('loguniform', [1e-13, 1e-6]),
@@ -1408,3 +1449,133 @@ def test_nss_checkpoint_resume_same_draws(tmp_path, monkeypatch):
     assert np.array_equal(res.samples, ref.samples) and res.lnZ == ref.lnZ
     assert res.start['steps'] == ref.start['steps'] and res.start['checkpoint']['resumes'] == 1
 
+
+class _Box:
+    """A stand-in prior set for the optimiser: starts at ones and at normal draws."""
+    def __init__(self, n):
+        self.n = n
+
+    def centre(self):
+        return np.ones(self.n)
+
+    def sample(self, rng, k):
+        return rng.standard_normal((k, self.n))
+
+    def unconstrain(self, x):
+        return np.asarray(x, float)
+
+
+def _badly_scaled(n=12, offset=1.2e5):
+    """Correlated, slightly non-Gaussian log density with widths from 1e-5 to 1, near ``offset``."""
+    rng = np.random.default_rng(5)
+    sd = np.logspace(-5, 0, n)
+    A = rng.standard_normal((n, n))
+    C = A @ A.T + n * np.eye(n)
+    C /= np.sqrt(np.outer(np.diag(C), np.diag(C)))
+    P, mu = jnp.asarray(np.linalg.inv(C)), jnp.asarray(0.3 * rng.standard_normal(n))
+
+    def logd(z):
+        u = (z - mu) / sd
+        return offset - 0.5 * u @ P @ u - 0.01 * jnp.sum(jnp.log1p(u ** 2))
+    return logd, np.asarray(mu), sd
+
+
+def test_find_start_badly_scaled():
+    """The maximum and the Laplace covariance of a badly scaled density with a large constant
+    (there SciPy's relative tolerance stops L-BFGS early)."""
+    from osiris.samplers.start import find_start
+    logd, mu, sd = _badly_scaled()
+    z, cov, info = find_start(logd, _Box(mu.size), np.random.default_rng(0), nstart=3)
+    assert np.all(np.abs(z - mu) < 1e-3 * sd)
+    assert abs(info['logdensity_max'] - 1.2e5) < 1e-5
+    assert info['logdensity_max'] >= info['logdensity_end'].max()
+    assert info['hessian_positive_definite']
+    ref = np.linalg.inv(-np.asarray(jax.hessian(logd)(jnp.asarray(mu))) * np.outer(sd, sd))
+    assert np.allclose(cov / np.outer(sd, sd), ref, atol=2e-3)
+
+
+def test_laplace_covariance_limits():
+    """Flat and wrongly curved directions are limited to ``max_sd``; next to a hard edge the
+    gradient differences are one-sided."""
+    from osiris.samplers.start import laplace_covariance
+    cov, pd = laplace_covariance(lambda z: -0.5 * (z[0] / 1e-3) ** 2 + 0. * z[1], np.zeros(2))
+    assert np.allclose(cov, np.diag([1e-6, 100.])) and not pd
+    cov, pd = laplace_covariance(lambda z: -0.5 * z[0] ** 2 + 2. * z[1] ** 2, np.zeros(2))
+    assert np.allclose(cov, np.diag([1., 0.25])) and not pd
+    cov, pd = laplace_covariance(lambda z: jnp.where(z[0] > 0., -jnp.inf, -0.5 * jnp.sum(z ** 2)), np.zeros(2))
+    assert np.allclose(cov, np.eye(2)) and pd
+
+
+def test_warning_when_the_start_is_not_a_maximum():
+    from osiris.samplers.start import _initial_positions
+
+    class Box(_Box):
+        def constrain(self, z):
+            return z, 0.
+    opts = dict(nchains=2, init='map', nstart=1)
+    with pytest.warns(UserWarning, match='not a maximum of the posterior'):
+        z0 = _initial_positions(lambda z: -0.5 * z[0] ** 2 + 0. * z[1], Box(2), opts, np.random.default_rng(0))[0]
+    assert z0.shape == (2, 2) and np.all(np.isfinite(z0))
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        _initial_positions(lambda z: -0.5 * jnp.sum(z ** 2), Box(2), opts, np.random.default_rng(0))
+
+
+def _correlated_gaussian(n=60):
+    """Gaussian log density with known covariance: widths 0.5 to 3, correlated."""
+    rng = np.random.default_rng(8)
+    Q = np.linalg.qr(rng.standard_normal((n, n)))[0]
+    C = (Q * np.linspace(0.5, 3., n) ** 2) @ Q.T
+    P = jnp.asarray(np.linalg.inv(C))
+    return (lambda z: -0.5 * z @ P @ z), C
+
+
+@pytest.mark.parametrize('sampler, dense', [('blackjax-nuts', True), ('numpyro-nuts', False)])
+def test_nuts_with_more_parameters_than_the_first_window(sampler, dense):
+    """60 parameters, more than the 25 draws of the first mass matrix: the known widths and
+    correlations are recovered, with short trajectories (a dense matrix without regularisation
+    reaches max_tree_depth all along the warmup)."""
+    from osiris.samplers import check_run
+    from osiris.samplers.nuts import _blackjax_nuts, _numpyro_nuts
+    logd, C = _correlated_gaussian()
+    n = len(C)
+    opts = check_run(sampler, dict(nsamples=2000, progress=False), n)[1]
+    assert opts['dense_mass'] is dense
+    z0 = np.random.default_rng(1).multivariate_normal(np.zeros(n), C, size=4)
+    out = (_blackjax_nuts if sampler == 'blackjax-nuts' else _numpyro_nuts)(
+        logd, z0, None, opts, jax.random.PRNGKey(0))
+    z = np.asarray(out['z']).reshape(-1, n)
+    sd = np.sqrt(np.diag(C))
+    assert np.all(np.abs(z.std(axis=0) / sd - 1.) < 0.06)
+    assert np.all(np.abs(z.mean(axis=0) / sd) < 0.06)
+    assert np.abs(np.cov(z.T) - C).max() / np.outer(sd, sd).max() < 0.08
+    assert np.asarray(out['num_steps']).max() <= 63 and not np.any(out['diverging'])
+
+
+def test_mass_matrix_with_few_draws():
+    """After a warmup whose windows have fewer draws than parameters, no direction of
+    blackjax's mass matrix is far too narrow (also in ``fit_many``, which uses the same warmup)."""
+    from osiris import batch
+    from osiris.samplers import check_run, nuts
+    assert batch.window_adaptation is nuts.window_adaptation
+    logd, C = _correlated_gaussian()
+    for dense in (True, False):
+        opts = check_run('blackjax-nuts', dict(dense_mass=dense))[1]
+        (_, par), _ = nuts.window_adaptation(logd, opts, len(C)).run(
+            jax.random.PRNGKey(3), jnp.zeros(len(C)), num_steps=150)
+        imm = np.asarray(par['inverse_mass_matrix'])
+        assert imm.ndim == (2 if dense else 1)
+        assert np.sqrt((np.linalg.eigvalsh(imm) if dense else imm).min()) > 0.3
+
+
+def test_dense_mass_default_and_choice():
+    """None: dense, but diagonal for numpyro-nuts from 25 parameters on; a given value is kept."""
+    from osiris.samplers import check_run
+
+    def dense(sampler, n, **o):
+        return check_run(sampler, o, n)[1]['dense_mass']
+    assert dense('blackjax-nuts', 101) is True and dense('blackjax-nuts', None) is True
+    assert dense('numpyro-nuts', 24) is True and dense('numpyro-nuts', 25) is False
+    for sampler in ('blackjax-nuts', 'numpyro-nuts'):
+        for n in (5, 101):
+            assert dense(sampler, n, dense_mass=True) is True and dense(sampler, n, dense_mass=False) is False
